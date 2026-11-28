@@ -19,10 +19,13 @@ import {
   LogOut,
   Moon,
   Network,
+  Package,
+  Rocket,
   Search,
   Server,
   ShieldCheck,
   Sun,
+  TerminalSquare,
   Workflow,
 } from 'lucide-vue-next'
 import type { Component } from 'vue'
@@ -54,8 +57,11 @@ const iconMap: Record<string, Component> = {
   Layers,
   LayoutGrid,
   Network,
+  Package,
+  Rocket,
   Server,
   ShieldCheck,
+  TerminalSquare,
   Workflow,
 }
 

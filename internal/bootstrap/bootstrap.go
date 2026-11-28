@@ -11,7 +11,9 @@ import (
 	"github.com/kinstall/kinstall/internal/adapter/store"
 	"github.com/kinstall/kinstall/internal/usecase/assets"
 	"github.com/kinstall/kinstall/internal/usecase/config"
+	"github.com/kinstall/kinstall/internal/usecase/delivery"
 	"github.com/kinstall/kinstall/internal/usecase/deploy"
+	"github.com/kinstall/kinstall/internal/usecase/foundation"
 	"github.com/kinstall/kinstall/internal/usecase/gateway"
 	"github.com/kinstall/kinstall/internal/usecase/identity"
 	"github.com/kinstall/kinstall/internal/usecase/nodes"
@@ -21,31 +23,36 @@ import (
 	"github.com/kinstall/kinstall/pkg/platform/crypto"
 	"github.com/kinstall/kinstall/pkg/platform/db"
 	"github.com/kinstall/kinstall/pkg/platform/id"
+	"github.com/kinstall/kinstall/pkg/platform/safefs"
 )
 
-const Version = "liveops-foundation/1.0.0"
+const Version = "liveops-next/2.0.0"
 
 type Options struct {
 	DBDriver    string
 	DBDSN       string
 	KeyringPath string
+	CASDir      string
 	Clock       id.Clock
 	SkipSeed    bool
 }
 
 type Container struct {
-	Logger   *slog.Logger
-	DB       *db.Store
-	Codec    *crypto.EnvelopeCodec
-	Repo     *store.Repo
-	Tokens   *auth.TokenManager
-	GWSecret []byte
-	Identity *identity.Service
-	Assets   *assets.Service
-	Config   *config.Service
-	Deploy   *deploy.Service
-	Nodes    *nodes.Service
-	Gateway  *gateway.Service
+	Logger     *slog.Logger
+	DB         *db.Store
+	Codec      *crypto.EnvelopeCodec
+	CAS        *safefs.CASStore
+	Repo       *store.Repo
+	Tokens     *auth.TokenManager
+	GWSecret   []byte
+	Identity   *identity.Service
+	Assets     *assets.Service
+	Config     *config.Service
+	Delivery   *delivery.Service
+	Deploy     *deploy.Service
+	Foundation *foundation.Service
+	Nodes      *nodes.Service
+	Gateway    *gateway.Service
 }
 
 func DefaultDataDir() string {
@@ -67,6 +74,9 @@ func Build(ctx context.Context, opts Options) (*Container, error) {
 	}
 	if opts.KeyringPath == "" {
 		opts.KeyringPath = filepath.Join(DefaultDataDir(), "keyring.json")
+	}
+	if opts.CASDir == "" {
+		opts.CASDir = filepath.Join(filepath.Dir(opts.KeyringPath), "cas")
 	}
 	if opts.Clock == nil {
 		opts.Clock = id.RealClock{}
@@ -107,20 +117,26 @@ func Build(ctx context.Context, opts Options) (*Container, error) {
 
 	tokens := auth.NewTokenManager(tokenKey, 12*time.Hour)
 	hub := deploy.NewEventHub()
+	cas := safefs.NewCASStore(opts.CASDir, 512<<20)
+	gwSvc := gateway.New(repo)
+	_, _ = gwSvc.ReloadSnapshot(ctx)
 
 	return &Container{
-		Logger:   logger,
-		DB:       dbStore,
-		Codec:    codec,
-		Repo:     repo,
-		Tokens:   tokens,
-		GWSecret: gwSecret,
-		Identity: identity.New(repo, tokens),
-		Assets:   assets.New(repo),
-		Config:   config.New(repo, codec),
-		Deploy:   deploy.New(repo, hub),
-		Nodes:    nodes.New(repo),
-		Gateway:  gateway.New(repo),
+		Logger:     logger,
+		DB:         dbStore,
+		Codec:      codec,
+		CAS:        cas,
+		Repo:       repo,
+		Tokens:     tokens,
+		GWSecret:   gwSecret,
+		Identity:   identity.New(repo, tokens),
+		Assets:     assets.New(repo),
+		Config:     config.New(repo, codec),
+		Delivery:   delivery.New(repo, codec),
+		Deploy:     deploy.New(repo, hub),
+		Foundation: foundation.New(repo, codec, cas),
+		Nodes:      nodes.New(repo),
+		Gateway:    gwSvc,
 	}, nil
 }
 

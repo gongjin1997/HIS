@@ -42,17 +42,20 @@ func main() {
 
 	probeReg := probes.NewRegistry("liveops-api", bootstrap.Version, c.DB.Ping)
 	router := httptransport.NewRouter(httptransport.Dependencies{
-		Identity: c.Identity,
-		Assets:   c.Assets,
-		Config:   c.Config,
-		Deploy:   c.Deploy,
-		Nodes:    c.Nodes,
-		Gateway:  c.Gateway,
-		Tokens:   c.Tokens,
-		Probes:   probeReg,
-		GWSecret: c.GWSecret,
-		StaticFS: web.DistFS(),
-		Logger:   c.Logger,
+		Identity:   c.Identity,
+		Assets:     c.Assets,
+		Config:     c.Config,
+		Delivery:   c.Delivery,
+		Deploy:     c.Deploy,
+		Foundation: c.Foundation,
+		Nodes:      c.Nodes,
+		Gateway:    c.Gateway,
+		Codec:      c.Codec,
+		Tokens:     c.Tokens,
+		Probes:     probeReg,
+		GWSecret:   c.GWSecret,
+		StaticFS:   web.DistFS(),
+		Logger:     c.Logger,
 	})
 
 	if *embeddedWorker {

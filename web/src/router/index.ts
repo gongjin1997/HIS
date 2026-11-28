@@ -32,11 +32,14 @@ const router = createRouter({
         { path: 'workspace/apps', name: 'workspace-apps', component: () => import('@/views/WorkspaceAppsView.vue') },
         { path: 'workspace/projects', name: 'workspace-projects', component: () => import('@/views/WorkspaceProjectsView.vue') },
 
-        // Tier 3: Project Workbench
+        // Tier 3: Project Workbench (All LiveOps Delivery & Operations Domains)
         { path: 'project/overview', name: 'project-overview', component: () => import('@/views/ProjectOverviewView.vue') },
         { path: 'project/assets', name: 'project-assets', component: () => import('@/views/ProjectAssetsView.vue') },
         { path: 'project/configs', name: 'project-configs', component: () => import('@/views/ProjectConfigsView.vue') },
+        { path: 'project/artifacts', name: 'project-artifacts', component: () => import('@/views/ProjectArtifactsView.vue') },
+        { path: 'project/delivery', name: 'project-delivery', component: () => import('@/views/ProjectDeliveryView.vue') },
         { path: 'project/jobs', name: 'project-jobs', component: () => import('@/views/ProjectJobsView.vue') },
+        { path: 'project/ops', name: 'project-ops', component: () => import('@/views/ProjectOpsView.vue') },
       ],
     },
     { path: '/:pathMatch(.*)*', redirect: '/home' },

@@ -19,6 +19,7 @@ build:
 	CGO_ENABLED=0 go build -trimpath -o bin/liveops-api ./cmd/liveops-api
 	CGO_ENABLED=0 go build -trimpath -o bin/liveops-worker ./cmd/liveops-worker
 	CGO_ENABLED=0 go build -trimpath -o bin/liveops-node ./cmd/liveops-node
+	CGO_ENABLED=0 go build -trimpath -o bin/liveops-relay ./cmd/liveops-relay
 	CGO_ENABLED=0 go build -trimpath -o bin/liveopsctl ./cmd/liveopsctl
 
 run-api:

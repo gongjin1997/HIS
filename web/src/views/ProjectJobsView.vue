@@ -4,10 +4,14 @@ import { ElMessage } from 'element-plus'
 import {
   CheckCircle2,
   Clock,
+  Cloud,
+  Layers,
+  Pause,
   Play,
   Plus,
   Radio,
   RefreshCw,
+  RotateCcw,
   SkipForward,
   Square,
   Terminal,
@@ -64,7 +68,33 @@ interface JobSnapshot {
   last_seq: number
 }
 
+interface DeployModelGroup {
+  group_id: string
+  name: string
+  description: string
+  nodes: Array<{ node_key: string; name: string; task_type: string }>
+  edges: Array<{ from_node: string; to_node: string }>
+}
+
+interface CloudAccount {
+  account_id: string
+  account_name: string
+  provider: string
+  region: string
+  endpoint: string
+}
+
+interface ResourceStack {
+  stack_id: string
+  stack_name: string
+  account_id: string
+  engine_kind: string
+  status: string
+  outputs?: Record<string, unknown>
+}
+
 const scope = useScopeStore()
+const activeTab = ref('pipelines')
 const jobs = ref<DeployJob[]>([])
 const activeSnap = ref<JobSnapshot | null>(null)
 const timeline = ref<TimelineEvent[]>([])
@@ -72,6 +102,10 @@ const selectedTaskId = ref<string>('')
 const sseConnected = ref(false)
 const loading = ref(false)
 let stopSSE: (() => void) | null = null
+
+const groups = ref<DeployModelGroup[]>([])
+const cloudAccounts = ref<CloudAccount[]>([])
+const stacks = ref<ResourceStack[]>([])
 
 // Builder modal
 const submitDlg = ref(false)
@@ -83,7 +117,12 @@ const customSteps = ref<Array<{ key: string; name: string; taskType: string; dep
   { key: 'verify', name: '探活验收', taskType: 'VERIFY', deps: ['deploy-a'], maxRetries: 0 },
 ])
 
-// Organize active job's tasks into horizontal topological stage waves (KubeSphere DevOps Pipeline look!)
+// Cloud Account & Stack modals
+const accDlg = ref(false)
+const accForm = ref({ accountName: '', provider: 'k8s', region: 'cn-east-1', endpoint: 'https://k8s.hospital.local:6443', credentials: '' })
+const stackDlg = ref(false)
+const stackForm = ref({ stack_name: '', account_id: '', engine_kind: 'terraform', template_body: '{"resource":{"namespace":"his-prod"}}' })
+
 const pipelineStages = computed<DeployTask[][]>(() => {
   if (!activeSnap.value) return []
   const tasks = activeSnap.value.tasks || []
@@ -129,20 +168,25 @@ function stateText(st: string) {
   const m: Record<string, string> = {
     SUCCEEDED: '已完成',
     RUNNING: '执行中',
+    PAUSED: '已暂停',
     RECONCILING: '核对中',
     READY: '待调度',
     PENDING: '等待前置',
     FAILED: '失败',
     CANCELLED: '已取消',
     SKIPPED: '已跳过',
+    ROLLED_BACK: '已回滚',
+    ACTIVE: '已生效',
+    APPLIED: '已生效',
+    DRAFT: '草稿',
   }
   return m[st] || st
 }
 
 function statePill(state: string) {
-  if (state === 'SUCCEEDED') return 'ks-pill-ok'
+  if (state === 'SUCCEEDED' || state === 'APPLIED' || state === 'ACTIVE') return 'ks-pill-ok'
   if (state === 'FAILED') return 'ks-pill-danger'
-  if (state === 'CANCELLED' || state === 'SKIPPED') return 'ks-pill-warn'
+  if (state === 'CANCELLED' || state === 'SKIPPED' || state === 'PAUSED' || state === 'ROLLED_BACK') return 'ks-pill-warn'
   return 'ks-pill-blue'
 }
 
@@ -159,11 +203,22 @@ function closeStream() {
   sseConnected.value = false
 }
 
-async function loadJobs() {
+async function loadAll() {
   loading.value = true
   try {
-    const { data } = await api.get<{ items: DeployJob[] }>('/api/v1/deploy/jobs?limit=30')
-    jobs.value = data.items || []
+    const [jRes, gRes, aRes, sRes] = await Promise.all([
+      api.get<{ items: DeployJob[] }>('/api/v1/deploy/jobs?limit=30'),
+      api.get<{ items: DeployModelGroup[] }>('/api/v1/deploy/groups'),
+      api.get<{ items: CloudAccount[] }>('/api/v1/deploy/cloud-accounts'),
+      api.get<{ items: ResourceStack[] }>('/api/v1/deploy/stacks'),
+    ])
+    jobs.value = jRes.data.items || []
+    groups.value = gRes.data.items || []
+    cloudAccounts.value = aRes.data.items || []
+    stacks.value = sRes.data.items || []
+    if (!stackForm.value.account_id && cloudAccounts.value.length > 0) {
+      stackForm.value.account_id = cloudAccounts.value[0].account_id
+    }
     if (jobs.value.length > 0) {
       const target = jobs.value.find((j) => j.job_id === activeSnap.value?.job.job_id) || jobs.value[0]
       await openJob(target.job_id)
@@ -180,7 +235,7 @@ async function openJob(jobId: string) {
   activeSnap.value = data
   timeline.value = data.timeline || []
 
-  if (!['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(data.job.state)) {
+  if (!['SUCCEEDED', 'FAILED', 'CANCELLED', 'ROLLED_BACK'].includes(data.job.state)) {
     sseConnected.value = true
     stopSSE = subscribeJobTimeline(jobId, data.last_seq, {
       onEvent: (seq, _evType, evData) => {
@@ -203,7 +258,7 @@ async function refreshSnapshotQuiet(jobId: string) {
     activeSnap.value = data
     const idx = jobs.value.findIndex((j) => j.job_id === jobId)
     if (idx >= 0) jobs.value[idx] = data.job
-    if (['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(data.job.state)) closeStream()
+    if (['SUCCEEDED', 'FAILED', 'CANCELLED', 'ROLLED_BACK'].includes(data.job.state)) closeStream()
   } catch {
     // ignore transient poll
   }
@@ -217,10 +272,10 @@ async function submitJob() {
       projectId: scope.projectId || 'prod-clinical',
       explicitGraph: true,
       tasks: [
-        { key: 'preflight', name: '配置与环境预检', taskType: 'CHECK', payload: { delayMs: 320 } },
-        { key: 'zone-a', name: 'A 区灰度发布', taskType: 'SYNC', payload: { delayMs: 420 } },
-        { key: 'zone-b', name: 'B 区灰度发布', taskType: 'SYNC', payload: { delayMs: 480 } },
-        { key: 'verify-all', name: '全链路健康验收', taskType: 'VERIFY', payload: { delayMs: 280 } },
+        { key: 'preflight', name: '配置与环境预检', taskType: 'CHECK', payload: { delayMs: 260 } },
+        { key: 'zone-a', name: 'A 区灰度发布', taskType: 'SYNC', payload: { delayMs: 360 } },
+        { key: 'zone-b', name: 'B 区灰度发布', taskType: 'SYNC', payload: { delayMs: 420 } },
+        { key: 'verify-all', name: '全链路健康验收', taskType: 'VERIFY', payload: { delayMs: 220 } },
       ],
       edges: [
         { from: 'preflight', to: 'zone-a' },
@@ -235,9 +290,9 @@ async function submitJob() {
       projectId: scope.projectId || 'prod-clinical',
       explicitGraph: true,
       tasks: [
-        { key: 'fault-node', name: '故障注入节点', taskType: 'CHECK', maxRetries: 1, payload: { delayMs: 220, simulateFail: true } },
-        { key: 'downstream', name: '受影响下游步骤', taskType: 'SYNC', payload: { delayMs: 200 } },
-        { key: 'healthy-branch', name: '独立健康业务分支', taskType: 'VERIFY', payload: { delayMs: 380 } },
+        { key: 'fault-node', name: '故障注入节点', taskType: 'CHECK', maxRetries: 1, payload: { delayMs: 200, simulateFail: true } },
+        { key: 'downstream', name: '受影响下游步骤', taskType: 'SYNC', payload: { delayMs: 180 } },
+        { key: 'healthy-branch', name: '独立健康业务分支', taskType: 'VERIFY', payload: { delayMs: 320 } },
       ],
       edges: [{ from: 'fault-node', to: 'downstream' }],
     }
@@ -257,7 +312,7 @@ async function submitJob() {
         name: s.name,
         taskType: s.taskType,
         maxRetries: s.maxRetries,
-        payload: { delayMs: 300 },
+        payload: { delayMs: 260 },
       })),
       edges,
     }
@@ -269,8 +324,43 @@ async function submitJob() {
     })
     ElMessage.success('发布作业已提交，后台调度引擎正在执行')
     submitDlg.value = false
-    await loadJobs()
+    activeTab.value = 'pipelines'
+    await loadAll()
     await openJob(res.data.job.job_id)
+  } catch (e) {
+    ElMessage.error(e instanceof ApiError ? e.message : String(e))
+  }
+}
+
+async function pauseActiveJob() {
+  if (!activeSnap.value) return
+  try {
+    await api.post(`/api/v1/deploy/jobs/${activeSnap.value.job.job_id}/pause`)
+    ElMessage.warning('发布作业已暂停，等待人工恢复')
+    await openJob(activeSnap.value.job.job_id)
+  } catch (e) {
+    ElMessage.error(e instanceof ApiError ? e.message : String(e))
+  }
+}
+
+async function resumeActiveJob() {
+  if (!activeSnap.value) return
+  try {
+    await api.post(`/api/v1/deploy/jobs/${activeSnap.value.job.job_id}/resume`)
+    ElMessage.success('发布作业已恢复调度')
+    await openJob(activeSnap.value.job.job_id)
+  } catch (e) {
+    ElMessage.error(e instanceof ApiError ? e.message : String(e))
+  }
+}
+
+async function rollbackActiveJob() {
+  if (!activeSnap.value) return
+  try {
+    const { data } = await api.post<JobSnapshot>(`/api/v1/deploy/jobs/${activeSnap.value.job.job_id}/rollback`)
+    ElMessage.warning('已生成反向拓扑回滚流水线')
+    await loadAll()
+    await openJob(data.job.job_id)
   } catch (e) {
     ElMessage.error(e instanceof ApiError ? e.message : String(e))
   }
@@ -291,29 +381,83 @@ async function cancelActiveJob() {
   }
 }
 
-onMounted(loadJobs)
+async function runGroup(g: DeployModelGroup) {
+  try {
+    const { data } = await api.post<JobSnapshot>(`/api/v1/deploy/groups/${g.group_id}/run`, {}, { idempotencyKey: newIdempotencyKey('grp') })
+    ElMessage.success(`编排组「${g.name}」已启动执行`)
+    activeTab.value = 'pipelines'
+    await loadAll()
+    await openJob(data.job.job_id)
+  } catch (e) {
+    ElMessage.error(e instanceof ApiError ? e.message : String(e))
+  }
+}
+
+async function createCloudAccount() {
+  try {
+    await api.post('/api/v1/deploy/cloud-accounts', accForm.value)
+    ElMessage.success('多云账号已加密登记')
+    accDlg.value = false
+    accForm.value = { accountName: '', provider: 'k8s', region: 'cn-east-1', endpoint: 'https://k8s.hospital.local:6443', credentials: '' }
+    await loadAll()
+  } catch (e) {
+    ElMessage.error(e instanceof ApiError ? e.message : String(e))
+  }
+}
+
+async function createStack() {
+  try {
+    await api.post('/api/v1/deploy/stacks', stackForm.value)
+    ElMessage.success('基础设施资源栈已创建')
+    stackDlg.value = false
+    await loadAll()
+  } catch (e) {
+    ElMessage.error(e instanceof ApiError ? e.message : String(e))
+  }
+}
+
+async function applyStack(stackId: string) {
+  try {
+    await api.post(`/api/v1/deploy/stacks/${stackId}/apply`)
+    ElMessage.success('资源栈编排已执行生效')
+    await loadAll()
+  } catch (e) {
+    ElMessage.error(e instanceof ApiError ? e.message : String(e))
+  }
+}
+
+onMounted(loadAll)
 onBeforeUnmount(closeStream)
-watch(() => [scope.tenantId, scope.appId], loadJobs)
+watch(() => [scope.tenantId, scope.appId], loadAll)
 </script>
 
 <template>
   <div class="ks-page">
     <KsBanner
-      title="发布与作业编排"
-      description="编排多阶段并发发布流水线，可视化跟踪每个执行步骤的状态流转、异常分支隔离与实时日志输出。"
+      title="发布编排与云资源栈"
+      description="编排多阶段并发发布流水线，支持暂停/恢复/反向回滚与实时日志追踪，同时纳管可复用编排组与多云基础设施资源栈。"
       :icon="Workflow"
       :badge="sseConnected ? '实时日志连接中' : `${jobs.length} 次发布记录`"
+      :tabs="[
+        { key: 'pipelines', label: '发布流水线执行', count: jobs.length },
+        { key: 'groups', label: '标准编排组模板', count: groups.length },
+        { key: 'cloud', label: '多云账号与资源栈', count: stacks.length },
+      ]"
+      :active-tab="activeTab"
+      @update:active-tab="activeTab = $event"
     >
       <template #actions>
-        <el-button :loading="loading" @click="loadJobs"><RefreshCw :size="14" /><span class="ks-gap">刷新</span></el-button>
-        <el-button type="primary" data-testid="submit-dag-btn" @click="submitDlg = true">
+        <el-button :loading="loading" @click="loadAll"><RefreshCw :size="14" /><span class="ks-gap">刷新</span></el-button>
+        <el-button v-if="activeTab === 'cloud'" @click="accDlg = true"><Cloud :size="14" /><span class="ks-gap">新增云账号</span></el-button>
+        <el-button v-if="activeTab === 'cloud'" type="primary" @click="stackDlg = true"><Plus :size="14" /><span class="ks-gap">新建资源栈</span></el-button>
+        <el-button v-else type="primary" data-testid="submit-dag-btn" @click="submitDlg = true">
           <Play :size="14" /><span class="ks-gap">发起发布作业</span>
         </el-button>
       </template>
     </KsBanner>
 
-    <div class="ks-split">
-      <!-- Left: Release Runs History -->
+    <!-- Tab 1: Pipeline Execution & Live SSE Console -->
+    <div v-if="activeTab === 'pipelines'" class="ks-split">
       <div class="ki-card">
         <div class="ki-card__title"><span>发布记录</span></div>
         <div class="ks-job-list">
@@ -337,7 +481,6 @@ watch(() => [scope.tenantId, scope.appId], loadJobs)
         </div>
       </div>
 
-      <!-- Right: Visual Pipeline Stages + Live Streaming Console -->
       <div v-if="activeSnap" class="ks-detail-col">
         <div class="ki-card">
           <div class="ki-card__title">
@@ -345,18 +488,28 @@ watch(() => [scope.tenantId, scope.appId], loadJobs)
               <span>{{ activeSnap.job.name }}</span>
               <span class="ki-badge ks-ml" :class="statePill(activeSnap.job.state)">{{ stateText(activeSnap.job.state) }}</span>
             </div>
-            <el-button
-              v-if="!['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(activeSnap.job.state)"
-              size="small"
-              type="danger"
-              plain
-              @click="cancelActiveJob"
-            >
-              <Square :size="12" /><span class="ks-gap-xs">中止发布</span>
-            </el-button>
+            <div class="ki-row-actions">
+              <el-button v-if="['RUNNING', 'PENDING'].includes(activeSnap.job.state)" size="small" @click="pauseActiveJob">
+                <Pause :size="12" /><span class="ks-gap-xs">暂停</span>
+              </el-button>
+              <el-button v-if="activeSnap.job.state === 'PAUSED'" size="small" type="primary" @click="resumeActiveJob">
+                <Play :size="12" /><span class="ks-gap-xs">继续</span>
+              </el-button>
+              <el-button v-if="['SUCCEEDED', 'FAILED'].includes(activeSnap.job.state)" size="small" @click="rollbackActiveJob">
+                <RotateCcw :size="12" /><span class="ks-gap-xs">反向回滚</span>
+              </el-button>
+              <el-button
+                v-if="!['SUCCEEDED', 'FAILED', 'CANCELLED', 'ROLLED_BACK'].includes(activeSnap.job.state)"
+                size="small"
+                type="danger"
+                plain
+                @click="cancelActiveJob"
+              >
+                <Square :size="12" /><span class="ks-gap-xs">中止发布</span>
+              </el-button>
+            </div>
           </div>
 
-          <!-- Authentic KubeSphere Horizontal Pipeline Stages Flow -->
           <div class="ks-pipeline-flow">
             <template v-for="(stage, sIdx) in pipelineStages" :key="sIdx">
               <div class="ks-stage-col">
@@ -392,7 +545,6 @@ watch(() => [scope.tenantId, scope.appId], loadJobs)
           </div>
         </div>
 
-        <!-- Authentic Dark Execution Log Terminal -->
         <div class="ki-card ks-term-card">
           <div class="ks-term-head">
             <div class="ks-term-title">
@@ -417,6 +569,60 @@ watch(() => [scope.tenantId, scope.appId], loadJobs)
             </div>
           </div>
         </div>
+      </div>
+    </div>
+
+    <!-- Tab 2: Standard Reusable Model Groups -->
+    <div v-else-if="activeTab === 'groups'" class="ki-card">
+      <div class="ki-card__title"><span><Layers :size="15" class="ks-inline-icon" /> 预置与应用编排组（支持跨节点参数传递与一键触发）</span></div>
+      <el-table :data="groups" size="small" empty-text="暂无编排组模板">
+        <el-table-column prop="name" label="编排组名称" width="220" />
+        <el-table-column prop="description" label="说明" min-width="200" />
+        <el-table-column label="拓扑规模" width="140">
+          <template #default="{ row }">
+            <span class="ki-badge ks-pill-blue">{{ row.nodes?.length || 0 }} 节点 · {{ row.edges?.length || 0 }} 依赖</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="130">
+          <template #default="{ row }">
+            <el-button size="small" type="primary" @click="runGroup(row)"><Play :size="12" /><span class="ks-gap-xs">一键运行</span></el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </div>
+
+    <!-- Tab 3: Multi-Cloud Accounts & Resource Stacks -->
+    <div v-else class="ks-detail-col">
+      <div class="ki-card">
+        <div class="ki-card__title">
+          <span><Cloud :size="15" class="ks-inline-icon" /> 多云 / 集群凭据账号 ({{ cloudAccounts.length }})</span>
+          <el-button size="small" @click="accDlg = true"><Plus :size="12" /><span class="ks-gap-xs">登记云账号</span></el-button>
+        </div>
+        <el-table :data="cloudAccounts" size="small" empty-text="暂无已登记云账号">
+          <el-table-column prop="account_name" label="账号名称" width="180" />
+          <el-table-column prop="provider" label="云厂商 / 平台" width="120"><template #default="{ row }"><span class="ki-badge ks-pill-blue ki-mono">{{ row.provider }}</span></template></el-table-column>
+          <el-table-column prop="region" label="地域" width="120" />
+          <el-table-column prop="endpoint" label="接入地址" min-width="220"><template #default="{ row }"><span class="ki-mono">{{ row.endpoint }}</span></template></el-table-column>
+        </el-table>
+      </div>
+
+      <div class="ki-card">
+        <div class="ki-card__title">
+          <span>基础设施资源栈 ({{ stacks.length }})</span>
+          <el-button size="small" type="primary" @click="stackDlg = true"><Plus :size="12" /><span class="ks-gap-xs">新建资源栈</span></el-button>
+        </div>
+        <el-table :data="stacks" size="small" empty-text="暂无资源栈">
+          <el-table-column prop="stack_name" label="资源栈名称" min-width="180" />
+          <el-table-column prop="engine_kind" label="编排引擎" width="130"><template #default="{ row }"><span class="ki-badge ks-pill-blue ki-mono">{{ row.engine_kind }}</span></template></el-table-column>
+          <el-table-column label="状态" width="110">
+            <template #default="{ row }"><span class="ki-badge" :class="statePill(row.status)">{{ stateText(row.status) }}</span></template>
+          </el-table-column>
+          <el-table-column label="操作" width="120">
+            <template #default="{ row }">
+              <el-button size="small" type="primary" plain @click="applyStack(row.stack_id)">执行编排</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
       </div>
     </div>
 
@@ -465,6 +671,54 @@ watch(() => [scope.tenantId, scope.appId], loadJobs)
         <el-button type="primary" data-testid="confirm-submit-dag" @click="submitJob">立即启动发布</el-button>
       </template>
     </el-dialog>
+
+    <!-- Cloud Account Modal -->
+    <el-dialog v-model="accDlg" title="登记多云 / 集群凭据账号" width="480px">
+      <el-form label-position="top">
+        <el-form-item label="账号名称" required><el-input v-model="accForm.accountName" placeholder="例如: 生产 Kubernetes 集群" /></el-form-item>
+        <el-form-item label="平台类型">
+          <el-select v-model="accForm.provider" style="width: 100%">
+            <el-option label="Kubernetes (k8s)" value="k8s" />
+            <el-option label="阿里云 (aliyun)" value="aliyun" />
+            <el-option label="华为云 (huaweicloud)" value="huaweicloud" />
+            <el-option label="AWS (aws)" value="aws" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="地域"><el-input v-model="accForm.region" /></el-form-item>
+        <el-form-item label="接入端点"><el-input v-model="accForm.endpoint" /></el-form-item>
+        <el-form-item label="加密访问凭据 (AK/SK 或 Token)" required><el-input v-model="accForm.credentials" type="password" show-password /></el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="accDlg = false">取消</el-button>
+        <el-button type="primary" @click="createCloudAccount">加密保存</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- Resource Stack Modal -->
+    <el-dialog v-model="stackDlg" title="新建云资源栈" width="520px">
+      <el-form label-position="top">
+        <el-form-item label="资源栈名称" required><el-input v-model="stackForm.stack_name" placeholder="例如: his-prod-vpc-stack" /></el-form-item>
+        <el-form-item label="关联云账号" required>
+          <el-select v-model="stackForm.account_id" style="width: 100%">
+            <el-option v-for="a in cloudAccounts" :key="a.account_id" :label="`${a.account_name} (${a.provider})`" :value="a.account_id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="编排引擎">
+          <el-select v-model="stackForm.engine_kind" style="width: 100%">
+            <el-option label="Terraform" value="terraform" />
+            <el-option label="CSB ROS" value="csb_ros" />
+            <el-option label="K8s Manifest" value="k8s_manifest" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="模板正文 (JSON / YAML)" required>
+          <el-input v-model="stackForm.template_body" type="textarea" :rows="5" class="ki-mono" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="stackDlg = false">取消</el-button>
+        <el-button type="primary" @click="createStack">保存资源栈</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -479,6 +733,11 @@ watch(() => [scope.tenantId, scope.appId], loadJobs)
 
 .ks-ml {
   margin-left: 8px;
+}
+
+.ks-inline-icon {
+  vertical-align: -2px;
+  margin-right: 6px;
 }
 
 .ks-split {
@@ -542,7 +801,6 @@ watch(() => [scope.tenantId, scope.appId], loadJobs)
   color: var(--ki-text-muted);
 }
 
-/* KubeSphere DevOps Pipeline Stage Graph */
 .ks-pipeline-flow {
   display: flex;
   align-items: stretch;
@@ -651,7 +909,6 @@ watch(() => [scope.tenantId, scope.appId], loadJobs)
   font-weight: var(--ki-fw-bold);
 }
 
-/* Dark Streaming Terminal Console */
 .ks-term-card {
   padding: 0;
   overflow: hidden;

@@ -130,7 +130,7 @@ func (r *Repo) Seed(ctx context.Context) error {
 		return fmt.Errorf("check seed status: %w", err)
 	}
 	if count > 0 {
-		return nil
+		return r.SeedFullDomains(ctx)
 	}
 
 	now := r.NowStr()
@@ -147,7 +147,7 @@ func (r *Repo) Seed(ctx context.Context) error {
 		return fmt.Errorf("hash auditor password: %w", err)
 	}
 
-	return r.db.WithTx(ctx, func(ctx context.Context, tx *db.Tx) error {
+	if err := r.db.WithTx(ctx, func(ctx context.Context, tx *db.Tx) error {
 		// 1. Seed Permissions Catalog
 		perms := []domain.Permission{
 			{PermCode: "*", Domain: "platform", Name: "平台超级权限", Description: "全平台所有资源完全控制权限"},
@@ -488,7 +488,10 @@ func (r *Repo) Seed(ctx context.Context) error {
 		}
 
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	return r.SeedFullDomains(ctx)
 }
 
 func (r *Repo) seedCMDB(ctx context.Context, tx *db.Tx, tid, aid, now string) error {

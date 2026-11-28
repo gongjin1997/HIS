@@ -8,9 +8,12 @@ import {
   GitFork,
   KeyRound,
   Network,
+  Package,
   RefreshCw,
+  Rocket,
   Server,
   ShieldCheck,
+  TerminalSquare,
   Workflow,
 } from 'lucide-vue-next'
 import KsBanner from '@/components/ks/KsBanner.vue'
@@ -32,13 +35,21 @@ interface OverviewData {
     users: number
     nodes: number
     nodesOnline: number
+    relays: number
     cmdbModels: number
     cmdbAssets: number
+    cmdbHosts: number
     configs: number
     envs: number
     jobs: number
     routers: number
     routes: number
+    orcTickets: number
+    deliveryProjects: number
+    expiringCerts: number
+    opsScripts: number
+    artifacts: number
+    basicomJobs: number
   }
   routeVersion: number
   auditChain: { valid: boolean; total: number }
@@ -60,9 +71,11 @@ function stateLabel(st: string) {
   const map: Record<string, string> = {
     SUCCEEDED: '已完成',
     RUNNING: '执行中',
+    PAUSED: '已暂停',
     PENDING: '等待中',
     FAILED: '执行失败',
     CANCELLED: '已取消',
+    ROLLED_BACK: '已回滚',
   }
   return map[st] || st
 }
@@ -90,7 +103,7 @@ watch(() => [scope.tenantId, scope.appId], load)
   <div class="ks-page">
     <KsBanner
       title="平台运行总览"
-      description="实时掌握全局企业空间、主机节点、资产台账、配置服务与近期发布任务运行状态。"
+      description="实时掌握八大核心域运行态势：企业空间、主机与执行面、CMDB 资产、配置中心、版本交付、制品镜像、基础运维、动态网关与审计链。"
       :icon="Gauge"
       :badge="overview?.probes?.ready ? '服务正常' : '检测中'"
     >
@@ -99,9 +112,9 @@ watch(() => [scope.tenantId, scope.appId], load)
           <RefreshCw :size="14" />
           <span class="ks-gap">刷新数据</span>
         </el-button>
-        <el-button type="primary" @click="router.push('/project/jobs')">
-          <Workflow :size="14" />
-          <span class="ks-gap">进入发布编排</span>
+        <el-button type="primary" @click="router.push('/project/delivery')">
+          <Rocket :size="14" />
+          <span class="ks-gap">进入版本交付</span>
         </el-button>
       </template>
     </KsBanner>
@@ -111,7 +124,7 @@ watch(() => [scope.tenantId, scope.appId], load)
         <div class="ks-kpi-card__icon ks-icon--ok"><Building2 :size="18" /></div>
         <div>
           <div class="ks-kpi-card__val ki-num">{{ overview?.counts.tenants ?? 0 }}</div>
-          <div class="ks-kpi-card__label">企业空间</div>
+          <div class="ks-kpi-card__label">企业空间（{{ overview?.counts.apps ?? 0 }} 应用 · {{ overview?.counts.users ?? 0 }} 成员）</div>
         </div>
       </div>
 
@@ -121,7 +134,7 @@ watch(() => [scope.tenantId, scope.appId], load)
           <div class="ks-kpi-card__val ki-num">
             {{ overview?.counts.nodesOnline ?? 0 }}<span class="ks-kpi-card__sub">/{{ overview?.counts.nodes ?? 0 }}</span>
           </div>
-          <div class="ks-kpi-card__label">在线主机节点</div>
+          <div class="ks-kpi-card__label">在线执行节点（{{ overview?.counts.relays ?? 0 }} 区域中转）</div>
         </div>
       </div>
 
@@ -129,7 +142,7 @@ watch(() => [scope.tenantId, scope.appId], load)
         <div class="ks-kpi-card__icon ks-icon--ok"><GitFork :size="18" /></div>
         <div>
           <div class="ks-kpi-card__val ki-num">{{ overview?.counts.cmdbAssets ?? 0 }}</div>
-          <div class="ks-kpi-card__label">CMDB 纳管资产（{{ overview?.counts.cmdbModels ?? 0 }} 类模型）</div>
+          <div class="ks-kpi-card__label">CMDB 资产（{{ overview?.counts.cmdbHosts ?? 0 }} 台主机 · {{ overview?.counts.cmdbModels ?? 0 }} 模型）</div>
         </div>
       </div>
 
@@ -141,11 +154,35 @@ watch(() => [scope.tenantId, scope.appId], load)
         </div>
       </div>
 
+      <div class="ks-kpi-card" @click="router.push('/project/delivery')">
+        <div class="ks-kpi-card__icon ks-icon--ok"><Rocket :size="18" /></div>
+        <div>
+          <div class="ks-kpi-card__val ki-num">{{ overview?.counts.deliveryProjects ?? 0 }}</div>
+          <div class="ks-kpi-card__label">版本交付单（{{ overview?.counts.expiringCerts ?? 0 }} 项证书预警）</div>
+        </div>
+      </div>
+
+      <div class="ks-kpi-card" @click="router.push('/project/artifacts')">
+        <div class="ks-kpi-card__icon ks-icon--blue"><Package :size="18" /></div>
+        <div>
+          <div class="ks-kpi-card__val ki-num">{{ overview?.counts.artifacts ?? 0 }}</div>
+          <div class="ks-kpi-card__label">可信软件制品包（内容寻址去重）</div>
+        </div>
+      </div>
+
+      <div class="ks-kpi-card" @click="router.push('/project/ops')">
+        <div class="ks-kpi-card__icon ks-icon--ok"><TerminalSquare :size="18" /></div>
+        <div>
+          <div class="ks-kpi-card__val ki-num">{{ overview?.counts.opsScripts ?? 0 }}</div>
+          <div class="ks-kpi-card__label">安全运维脚本（{{ overview?.counts.basicomJobs ?? 0 }} 次作业）</div>
+        </div>
+      </div>
+
       <div class="ks-kpi-card" @click="router.push('/platform/gateway')">
-        <div class="ks-kpi-card__icon ks-icon--ok"><Network :size="18" /></div>
+        <div class="ks-kpi-card__icon ks-icon--blue"><Network :size="18" /></div>
         <div>
           <div class="ks-kpi-card__val ki-num">{{ overview?.counts.routes ?? 0 }}</div>
-          <div class="ks-kpi-card__label">活跃路由规则</div>
+          <div class="ks-kpi-card__label">动态路由规则（版本 v{{ overview?.routeVersion ?? 1 }}）</div>
         </div>
       </div>
 
@@ -153,7 +190,7 @@ watch(() => [scope.tenantId, scope.appId], load)
         <div class="ks-kpi-card__icon ks-icon--ok"><ShieldCheck :size="18" /></div>
         <div>
           <div class="ks-kpi-card__val ki-num">{{ overview?.auditChain.total ?? 0 }}</div>
-          <div class="ks-kpi-card__label">操作审计记录（{{ overview?.auditChain.valid ? '完整可信' : '待核验' }}）</div>
+          <div class="ks-kpi-card__label">操作审计链（{{ overview?.auditChain.valid ? '校验完整' : '待核验' }} · {{ overview?.counts.orcTickets ?? 0 }} 变更单）</div>
         </div>
       </div>
     </div>
@@ -167,22 +204,22 @@ watch(() => [scope.tenantId, scope.appId], load)
         <div class="ks-svc-list">
           <div class="ks-svc-row">
             <div>
-              <div class="ks-svc-row__name">平台控制面服务</div>
-              <div class="ks-svc-row__sub">提供身份认证、多租户隔离与业务接口服务</div>
+              <div class="ks-svc-row__name">平台控制面与动态代理网关</div>
+              <div class="ks-svc-row__sub">提供身份认证、多租户隔离、反向代理限流熔断与业务接口服务</div>
             </div>
             <span class="ki-badge ks-pill-ok">运行正常</span>
           </div>
           <div class="ks-svc-row">
             <div>
               <div class="ks-svc-row__name">元数据与事务存储引擎</div>
-              <div class="ks-svc-row__sub">保障资产台账、配置快照与作业状态强一致持久化</div>
+              <div class="ks-svc-row__sub">保障 CMDB 资产、加密配置快照、制品元数据与审计链强一致持久化</div>
             </div>
             <span class="ki-badge ks-pill-ok">{{ overview?.probes?.db ? '已连接' : '异常' }}</span>
           </div>
           <div class="ks-svc-row">
             <div>
-              <div class="ks-svc-row__name">后台调度与健康巡检引擎</div>
-              <div class="ks-svc-row__sub">异步调度多阶段发布任务与节点心跳超时监测</div>
+              <div class="ks-svc-row__name">异步编排与交付调度引擎</div>
+              <div class="ks-svc-row__sub">负责多阶段发布编排、M1/M2/M3 版本交付推进与节点心跳超时监测</div>
             </div>
             <span class="ki-badge ks-pill-ok">巡检中</span>
           </div>
@@ -191,8 +228,8 @@ watch(() => [scope.tenantId, scope.appId], load)
 
       <div class="ki-card">
         <div class="ki-card__title">
-          <span>近期发布记录</span>
-          <el-button size="small" @click="router.push('/project/jobs')">全部作业</el-button>
+          <span>近期发布编排记录</span>
+          <el-button size="small" @click="router.push('/project/jobs')"><Workflow :size="12" /><span class="ks-gap-xs">全部作业</span></el-button>
         </div>
         <el-table :data="overview?.recentJobs || []" size="small" empty-text="暂无发布作业记录">
           <el-table-column prop="name" label="发布名称" min-width="180" />
@@ -216,6 +253,10 @@ watch(() => [scope.tenantId, scope.appId], load)
 <style scoped>
 .ks-gap {
   margin-left: 6px;
+}
+
+.ks-gap-xs {
+  margin-left: 4px;
 }
 
 .ks-kpi-grid {

@@ -386,7 +386,7 @@ func (r *Repo) ClaimNextReadyTask(ctx context.Context, owner string, leaseTTL ti
 			`SELECT t.tenant_id, t.app_id, t.job_id, t.task_id, t.task_key, t.lease_epoch, t.attempt_no
 			 FROM deploy_tasks t
 			 JOIN deploy_jobs j ON j.tenant_id=t.tenant_id AND j.app_id=t.app_id AND j.job_id=t.job_id
-			 WHERE t.state='READY' AND j.cancel_requested=0
+			 WHERE t.state='READY' AND j.cancel_requested=0 AND j.state<>'PAUSED'
 			 ORDER BY t.updated_at ASC, t.task_id ASC
 			 LIMIT 1`,
 		).Scan(&tid, &aid, &jobID, &taskID, &taskKey, &curEpoch, &curAttempt)

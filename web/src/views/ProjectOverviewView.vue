@@ -1,29 +1,37 @@
 <script setup lang="ts">
 import { onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { Activity, ArrowRight, GitFork, KeyRound, Workflow } from 'lucide-vue-next'
+import { Activity, ArrowRight, GitFork, KeyRound, Package, Rocket, TerminalSquare, Workflow } from 'lucide-vue-next'
 import KsBanner from '@/components/ks/KsBanner.vue'
 import { api } from '@/api/client'
 import { useScopeStore } from '@/stores/scope'
 
 const router = useRouter()
 const scope = useScopeStore()
-const stats = ref({ assets: 0, models: 0, configs: 0, envs: 0, jobs: 0 })
+const stats = ref({ assets: 0, models: 0, hosts: 0, configs: 0, envs: 0, jobs: 0, artifacts: 0, deliveries: 0, scripts: 0 })
 
 async function load() {
-  const [m, i, c, e, j] = await Promise.all([
+  const [m, i, h, c, e, j, a, d, s] = await Promise.all([
     api.get<{ total: number }>('/api/v1/assets/models'),
     api.get<{ total: number }>('/api/v1/assets/instances'),
+    api.get<{ total: number }>('/api/v1/assets/hosts'),
     api.get<{ total: number }>('/api/v1/config/configurations'),
     api.get<{ total: number }>('/api/v1/config/environments'),
     api.get<{ total: number }>('/api/v1/deploy/jobs'),
+    api.get<{ total: number }>('/api/v1/foundation/artifacts/detailed'),
+    api.get<{ total: number }>('/api/v1/delivery/projects'),
+    api.get<{ total: number }>('/api/v1/foundation/scripts'),
   ])
   stats.value = {
     models: m.data.total || 0,
     assets: i.data.total || 0,
+    hosts: h.data.total || 0,
     configs: c.data.total || 0,
     envs: e.data.total || 0,
     jobs: j.data.total || 0,
+    artifacts: a.data.total || 0,
+    deliveries: d.data.total || 0,
+    scripts: s.data.total || 0,
   }
 }
 
@@ -35,7 +43,7 @@ watch(() => [scope.tenantId, scope.appId, scope.projectId], load)
   <div class="ks-page">
     <KsBanner
       :title="scope.currentProject?.name || scope.currentApp?.name || '项目工作台'"
-      description="统一管理当前项目的 CMDB 业务与资源资产、多环境加密配置集及并发发布流水线。"
+      description="统一管理当前项目的 CMDB 资产主机、多环境配置与参数、软件制品与容器镜像、版本交付流水线、发布编排及基础运维作业。"
       :icon="Activity"
       :badge="scope.currentApp?.name || scope.appId"
     />
@@ -47,8 +55,8 @@ watch(() => [scope.tenantId, scope.appId, scope.projectId], load)
           <span class="ki-num ks-hub-card__metric">{{ stats.assets }}</span>
         </div>
         <div class="ks-hub-card__title">配置管理数据库 (CMDB)</div>
-        <p class="ks-hub-card__desc">已内置 {{ stats.models }} 类标准模型，支持业务/资源双树目录、自定义拓扑与 Excel 批量导入</p>
-        <div class="ks-hub-card__cta"><span>管理资产与拓扑</span><ArrowRight :size="14" /></div>
+        <p class="ks-hub-card__desc">纳管 {{ stats.models }} 类模型与 {{ stats.hosts }} 台独立主机，支持双树目录、自动采集与动态分组</p>
+        <div class="ks-hub-card__cta"><span>管理资产与主机</span><ArrowRight :size="14" /></div>
       </div>
 
       <div class="ki-card ks-hub-card" @click="router.push('/project/configs')">
@@ -56,9 +64,29 @@ watch(() => [scope.tenantId, scope.appId, scope.projectId], load)
           <div class="ks-hub-card__icon ks-icon--blue"><KeyRound :size="20" /></div>
           <span class="ki-num ks-hub-card__metric">{{ stats.configs }}</span>
         </div>
-        <div class="ks-hub-card__title">配置中心与环境管理</div>
-        <p class="ks-hub-card__desc">管理 {{ stats.envs }} 套环境配置合集，提供加密凭证受控查阅、版本 Diff 对比与一键回滚</p>
-        <div class="ks-hub-card__cta"><span>管理配置与环境</span><ArrowRight :size="14" /></div>
+        <div class="ks-hub-card__title">配置与参数中心</div>
+        <p class="ks-hub-card__desc">管理 {{ stats.envs }} 套环境配置与运行参数，支持加密查阅、脱敏跨环境克隆与版本回滚</p>
+        <div class="ks-hub-card__cta"><span>管理配置与参数</span><ArrowRight :size="14" /></div>
+      </div>
+
+      <div class="ki-card ks-hub-card" @click="router.push('/project/artifacts')">
+        <div class="ks-hub-card__head">
+          <div class="ks-hub-card__icon ks-icon--ok"><Package :size="20" /></div>
+          <span class="ki-num ks-hub-card__metric">{{ stats.artifacts }}</span>
+        </div>
+        <div class="ks-hub-card__title">软件制品与容器镜像</div>
+        <p class="ks-hub-card__desc">内容寻址去重存储、数字签名严格验签、正式发版与免命令行 OCI 镜像架构校验推送</p>
+        <div class="ks-hub-card__cta"><span>管理制品与镜像</span><ArrowRight :size="14" /></div>
+      </div>
+
+      <div class="ki-card ks-hub-card" @click="router.push('/project/delivery')">
+        <div class="ks-hub-card__head">
+          <div class="ks-hub-card__icon ks-icon--blue"><Rocket :size="20" /></div>
+          <span class="ki-num ks-hub-card__metric">{{ stats.deliveries }}</span>
+        </div>
+        <div class="ks-hub-card__title">版本交付中心</div>
+        <p class="ks-hub-card__desc">IaC 模板库、K8s 资源规格、三级参数合并预览、证书有效期巡检与 M1/M2/M3 分批交付</p>
+        <div class="ks-hub-card__cta"><span>发起版本交付</span><ArrowRight :size="14" /></div>
       </div>
 
       <div class="ki-card ks-hub-card" @click="router.push('/project/jobs')">
@@ -66,9 +94,19 @@ watch(() => [scope.tenantId, scope.appId, scope.projectId], load)
           <div class="ks-hub-card__icon ks-icon--ok"><Workflow :size="20" /></div>
           <span class="ki-num ks-hub-card__metric">{{ stats.jobs }}</span>
         </div>
-        <div class="ks-hub-card__title">发布与作业编排</div>
-        <p class="ks-hub-card__desc">支持多阶段并发发布流水线可视化追踪、实时日志流与异常分支隔离保护</p>
-        <div class="ks-hub-card__cta"><span>发起与追踪发布</span><ArrowRight :size="14" /></div>
+        <div class="ks-hub-card__title">发布编排与云资源栈</div>
+        <p class="ks-hub-card__desc">多阶段并发编排流水线、实时日志、暂停/回滚控制与多云基础设施资源栈管理</p>
+        <div class="ks-hub-card__cta"><span>管理发布流水线</span><ArrowRight :size="14" /></div>
+      </div>
+
+      <div class="ki-card ks-hub-card" @click="router.push('/project/ops')">
+        <div class="ks-hub-card__head">
+          <div class="ks-hub-card__icon ks-icon--blue"><TerminalSquare :size="20" /></div>
+          <span class="ki-num ks-hub-card__metric">{{ stats.scripts }}</span>
+        </div>
+        <div class="ks-hub-card__title">基础运维作业</div>
+        <p class="ks-hub-card__desc">风控签名运维脚本库、跨节点批量脚本执行、受控文件分发与 TCP 端口连通性拨测</p>
+        <div class="ks-hub-card__cta"><span>执行日常运维</span><ArrowRight :size="14" /></div>
       </div>
     </div>
   </div>
@@ -77,8 +115,20 @@ watch(() => [scope.tenantId, scope.appId, scope.projectId], load)
 <style scoped>
 .ks-hub-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--ki-space-4);
+}
+
+@media (max-width: 1024px) {
+  .ks-hub-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 680px) {
+  .ks-hub-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .ks-hub-card {

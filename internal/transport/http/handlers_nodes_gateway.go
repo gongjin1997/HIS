@@ -21,7 +21,7 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("allApps") == "true" {
 		filter.AppID = ""
 	}
-	items, err := s.d.Nodes.ListNodes(r.Context(), filter)
+	items, err := s.d.Nodes.ListNodesDetailed(r.Context(), filter)
 	if err != nil {
 		writeDomainErr(w, err)
 		return
@@ -73,9 +73,14 @@ func (s *Server) handleNodeEnroll(w http.ResponseWriter, r *http.Request) {
 		writeDomainErr(w, err)
 		return
 	}
+	pubKey := ""
+	if s.d.Codec != nil {
+		pubKey = s.d.Codec.PublicKeyBase64()
+	}
 	httpx.WriteJSON(w, http.StatusCreated, map[string]any{
-		"node":       node,
-		"credential": cred,
+		"node":             node,
+		"credential":       cred,
+		"ed25519PublicKey": pubKey,
 	})
 }
 
@@ -96,13 +101,16 @@ func (s *Server) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		IPAddress    string `json:"ipAddress"`
-		AgentVersion string `json:"agentVersion"`
+		IPAddress    string             `json:"ipAddress"`
+		AgentVersion string             `json:"agentVersion"`
+		Zone         string             `json:"zone"`
+		RelayID      string             `json:"relayId"`
+		Metrics      domain.HostMetrics `json:"metrics"`
 	}
 	if r.ContentLength > 0 {
-		_, _ = httpx.DecodeStrictJSON(w, r, &req, 32<<10)
+		_, _ = httpx.DecodeStrictJSON(w, r, &req, 64<<10)
 	}
-	updated, err := s.d.Nodes.Heartbeat(r.Context(), node, req.IPAddress, req.AgentVersion)
+	updated, err := s.d.Nodes.HeartbeatWithMetrics(r.Context(), node, req.IPAddress, req.AgentVersion, req.Zone, req.RelayID, req.Metrics)
 	if err != nil {
 		writeDomainErr(w, err)
 		return
@@ -240,38 +248,58 @@ func (s *Server) handleCreateRouter(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusCreated, rt)
 }
 
-func (s *Server) handleListRoutes(w http.ResponseWriter, r *http.Request) {
-	_, scope := ctxScope(r)
-	items, routeVer, err := s.d.Gateway.ListRoutes(r.Context(), scope, r.URL.Query().Get("routerId"))
-	if err != nil {
-		writeDomainErr(w, err)
-		return
-	}
-	httpx.SetVersionETag(w, routeVer)
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{
-		"items":        items,
-		"routeVersion": routeVer,
-		"total":        len(items),
-	})
-}
-
 func (s *Server) handleCreateRoute(w http.ResponseWriter, r *http.Request) {
 	tc, scope := ctxScope(r)
 	var req struct {
-		RouterID     string `json:"routerId"`
-		Name         string `json:"name"`
-		PathPrefix   string `json:"pathPrefix"`
-		UpstreamURL  string `json:"upstreamUrl"`
-		IsDefault    bool   `json:"isDefault"`
-		StripPrefix  bool   `json:"stripPrefix"`
-		TimeoutMs    int    `json:"timeoutMs"`
-		RateLimitQPS int    `json:"rateLimitQps"`
+		RouterID       string                `json:"routerId"`
+		RouteKey       string                `json:"routeKey"`
+		Name           string                `json:"name"`
+		HTTPMethod     string                `json:"httpMethod"`
+		PathPrefix     string                `json:"pathPrefix"`
+		UpstreamURL    string                `json:"upstreamUrl"`
+		AuthMode       string                `json:"authMode"`
+		AllowedAppIDs  []string              `json:"allowedAppIds"`
+		IsDefault      bool                  `json:"isDefault"`
+		StripPrefix    bool                  `json:"stripPrefix"`
+		TimeoutMs      int                   `json:"timeoutMs"`
+		RateLimitQPS   int                   `json:"rateLimitQps"`
+		RateBurst      int                   `json:"rateBurst"`
+		ParamMappings  []domain.ParamMapping `json:"paramMappings"`
+		StaticHeaders  map[string]string     `json:"staticHeaders"`
+		SandboxEnabled *bool                 `json:"sandboxEnabled"`
 	}
 	if _, err := httpx.DecodeStrictJSON(w, r, &req, 64<<10); err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", err.Error(), nil)
 		return
 	}
-	rt, err := s.d.Gateway.CreateRoute(r.Context(), tc, scope, req.RouterID, req.Name, req.PathPrefix, req.UpstreamURL, req.IsDefault, req.StripPrefix, req.TimeoutMs, req.RateLimitQPS)
+	sandbox := true
+	if req.SandboxEnabled != nil {
+		sandbox = *req.SandboxEnabled
+	}
+	rt, err := s.d.Gateway.CreateRouteFull(r.Context(), tc, scope, struct {
+		RouterID       string
+		RouteKey       string
+		Name           string
+		HTTPMethod     string
+		PathPrefix     string
+		UpstreamURL    string
+		AuthMode       string
+		AllowedAppIDs  []string
+		IsDefault      bool
+		StripPrefix    bool
+		TimeoutMs      int
+		RateLimitQPS   int
+		RateBurst      int
+		ParamMappings  []domain.ParamMapping
+		StaticHeaders  map[string]string
+		SandboxEnabled bool
+	}{
+		RouterID: req.RouterID, RouteKey: req.RouteKey, Name: req.Name, HTTPMethod: req.HTTPMethod,
+		PathPrefix: req.PathPrefix, UpstreamURL: req.UpstreamURL, AuthMode: req.AuthMode,
+		AllowedAppIDs: req.AllowedAppIDs, IsDefault: req.IsDefault, StripPrefix: req.StripPrefix,
+		TimeoutMs: req.TimeoutMs, RateLimitQPS: req.RateLimitQPS, RateBurst: req.RateBurst,
+		ParamMappings: req.ParamMappings, StaticHeaders: req.StaticHeaders, SandboxEnabled: sandbox,
+	})
 	if err != nil {
 		writeDomainErr(w, err)
 		return

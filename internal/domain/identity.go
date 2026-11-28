@@ -126,3 +126,78 @@ type AuditLog struct {
 	Signature    string    `json:"signature"`
 	CreatedAt    time.Time `json:"created_at"`
 }
+
+type Dictionary struct {
+	TenantID    string         `json:"tenant_id"`
+	DictID      string         `json:"dict_id"`
+	DictGroup   string         `json:"dict_group"`
+	DictKey     string         `json:"dict_key"`
+	DictValue   string         `json:"dict_value"`
+	Extra       map[string]any `json:"extra"`
+	Description string         `json:"description"`
+	UpdatedBy   string         `json:"updated_by"`
+	CreatedAt   time.Time      `json:"created_at"`
+	UpdatedAt   time.Time      `json:"updated_at"`
+}
+
+type ORCTicket struct {
+	TenantID     string     `json:"tenant_id"`
+	TicketID     string     `json:"ticket_id"`
+	TicketNo     string     `json:"ticket_no"`
+	Title        string     `json:"title"`
+	TargetEnv    string     `json:"target_env"` // dev | sit | uat | beta | prod
+	RiskLevel    string     `json:"risk_level"` // LOW | MEDIUM | HIGH
+	Status       string     `json:"status"`     // PENDING | APPROVED | REJECTED | USED
+	ValidFrom    time.Time  `json:"valid_from"`
+	ValidUntil   time.Time  `json:"valid_until"`
+	Requester    string     `json:"requester"`
+	Approver     string     `json:"approver,omitempty"`
+	ApprovedAt   *time.Time `json:"approved_at,omitempty"`
+	RejectReason string     `json:"reject_reason,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
+}
+
+type ORCCheckResult struct {
+	Allowed      bool   `json:"allowed"`
+	TicketNo     string `json:"ticket_no"`
+	TargetEnv    string `json:"target_env"`
+	RiskLevel    string `json:"risk_level"`
+	Status       string `json:"status"`
+	RejectReason string `json:"reject_reason,omitempty"`
+}
+
+// ValidateORCTicket deterministically validates whether an ORC change ticket authorizes a targetEnv change at now.
+func ValidateORCTicket(t *ORCTicket, targetEnv string, now time.Time) ORCCheckResult {
+	if t == nil {
+		return ORCCheckResult{
+			Allowed:      false,
+			TargetEnv:    targetEnv,
+			RejectReason: "未找到对应的 ORC 变更工单",
+		}
+	}
+	res := ORCCheckResult{
+		TicketNo:  t.TicketNo,
+		TargetEnv: t.TargetEnv,
+		RiskLevel: t.RiskLevel,
+		Status:    t.Status,
+	}
+	if t.Status != "APPROVED" {
+		res.RejectReason = "变更工单尚未审批通过（当前状态：" + t.Status + "）"
+		return res
+	}
+	if targetEnv != "" && t.TargetEnv != "" && t.TargetEnv != targetEnv {
+		res.RejectReason = "变更工单目标环境不匹配（工单为 " + t.TargetEnv + "，请求为 " + targetEnv + "）"
+		return res
+	}
+	if now.Before(t.ValidFrom) {
+		res.RejectReason = "当前时间尚未进入变更窗口"
+		return res
+	}
+	if now.After(t.ValidUntil) {
+		res.RejectReason = "当前时间已超出变更窗口有效期"
+		return res
+	}
+	res.Allowed = true
+	return res
+}

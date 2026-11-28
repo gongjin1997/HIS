@@ -3,7 +3,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Handle, Position, VueFlow, type Edge, type Node } from '@xyflow/vue'
 import '@xyflow/vue/dist/style.css'
-import { Download, GitFork, Link2, Plus, RefreshCw, Save, Trash2, Upload } from 'lucide-vue-next'
+import { Download, GitFork, Link2, Plus, Radar, RefreshCw, Save, Server, Trash2, Upload } from 'lucide-vue-next'
 import KsBanner from '@/components/ks/KsBanner.vue'
 import { api, ApiError, apiRequest } from '@/api/client'
 import { useScopeStore } from '@/stores/scope'
@@ -56,12 +56,54 @@ interface TreeNodeItem {
   children: TreeNodeItem[]
 }
 
+interface CMDBHostRow {
+  host_id: string
+  host_name: string
+  inner_ip: string
+  os_arch: string
+  os_info: string
+  cpu_cores: number
+  memory_mb: number
+  disk_gb: number
+  agent_id: string
+  module_ids?: string[]
+  last_scanned_at?: string
+}
+
+interface HostDiscoveryData {
+  host: CMDBHostRow
+  processes: Array<{ proc_name: string; pid: number; run_user: string; listen_port?: number; cmd_line: string }>
+  systemUsers: Array<{ os_username: string; uid: number; home_dir: string; shell: string }>
+}
+
+interface DynamicGroupRow {
+  group_id: string
+  group_name: string
+  target_kind: string
+  description: string
+  conditions: Array<{ field: string; operator: string; value: string }>
+}
+
 const scope = useScopeStore()
 const activeTab = ref('directory')
 const loading = ref(false)
 const models = ref<AssetModel[]>([])
 const instances = ref<AssetInstance[]>([])
 const allEdges = ref<AssetEdge[]>([])
+const hosts = ref<CMDBHostRow[]>([])
+const dynamicGroups = ref<DynamicGroupRow[]>([])
+const onlineNodes = ref<Array<{ node_id: string; hostname: string; status: string }>>([])
+
+// First-Class Host & Discovery state
+const hostDlg = ref(false)
+const hostForm = ref({ hostName: '', innerIp: '', osArch: 'linux/amd64', osInfo: 'Ubuntu 22.04 LTS', cpuCores: 8, memoryMb: 16384, diskGb: 200, agentId: '' })
+const discoveryDrawer = ref(false)
+const discoveryData = ref<HostDiscoveryData | null>(null)
+
+// Dynamic Group state
+const dgDlg = ref(false)
+const dgForm = ref({ groupName: '', description: '', field: 'os_arch', op: 'contains', value: 'amd64' })
+const dgPreviewHosts = ref<CMDBHostRow[]>([])
 
 // Left Tree Filter (Directory Tab)
 const dirTreeKind = ref<'business' | 'resource'>('business')
@@ -269,13 +311,19 @@ const flowEdges = computed<Edge[]>(() =>
 async function loadAll() {
   loading.value = true
   try {
-    const [mRes, topoRes] = await Promise.all([
+    const [mRes, topoRes, hRes, dgRes, nRes] = await Promise.all([
       api.get<{ items: AssetModel[] }>('/api/v1/assets/models'),
       api.get<{ instances: AssetInstance[]; edges: AssetEdge[] }>('/api/v1/assets/topology'),
+      api.get<{ items: CMDBHostRow[] }>('/api/v1/assets/hosts'),
+      api.get<{ items: DynamicGroupRow[] }>('/api/v1/assets/dynamic-groups'),
+      api.get<{ items: Array<{ node_id: string; hostname: string; status: string }> }>('/api/v1/nodes?allApps=true'),
     ])
     models.value = mRes.data.items || []
     instances.value = topoRes.data.instances || []
     allEdges.value = topoRes.data.edges || []
+    hosts.value = hRes.data.items || []
+    dynamicGroups.value = dgRes.data.items || []
+    onlineNodes.value = nRes.data.items || []
     if (!selectedStudioModel.value && models.value.length > 0) {
       selectedStudioModel.value = models.value[0]
     }
@@ -285,6 +333,87 @@ async function loadAll() {
     }
   } finally {
     loading.value = false
+  }
+}
+
+async function createHost() {
+  try {
+    await api.post('/api/v1/assets/hosts', hostForm.value)
+    ElMessage.success('独立主机资产已登记')
+    hostDlg.value = false
+    hostForm.value = { hostName: '', innerIp: '', osArch: 'linux/amd64', osInfo: 'Ubuntu 22.04 LTS', cpuCores: 8, memoryMb: 16384, diskGb: 200, agentId: '' }
+    await loadAll()
+  } catch (e) {
+    ElMessage.error(e instanceof ApiError ? e.message : String(e))
+  }
+}
+
+async function deleteHost(h: CMDBHostRow) {
+  try {
+    await api.del(`/api/v1/assets/hosts/${h.host_id}`)
+    ElMessage.success('主机记录已移除')
+    await loadAll()
+  } catch (e) {
+    ElMessage.error(e instanceof ApiError ? e.message : String(e))
+  }
+}
+
+async function triggerHostScan(h: CMDBHostRow) {
+  const nodeId = h.agent_id || onlineNodes.value.find((n) => n.status === 'ONLINE')?.node_id || ''
+  try {
+    await api.post(`/api/v1/assets/hosts/${h.host_id}/scan`, { nodeId, plugins: ['os_info', 'cpu_info', 'mem_info', 'disk_info', 'process_scan', 'os_users'] })
+    ElMessage.success('已向边缘节点下发只读资产采集任务，稍后点击「采集详情」查看结果')
+  } catch (e) {
+    ElMessage.error(e instanceof ApiError ? e.message : String(e))
+  }
+}
+
+async function openDiscovery(h: CMDBHostRow) {
+  try {
+    const { data } = await api.get<HostDiscoveryData>(`/api/v1/assets/hosts/${h.host_id}/discovery`)
+    discoveryData.value = data
+    discoveryDrawer.value = true
+  } catch (e) {
+    ElMessage.error(e instanceof ApiError ? e.message : String(e))
+  }
+}
+
+async function previewDynamicGroup() {
+  try {
+    const { data } = await api.post<{ items: CMDBHostRow[] }>('/api/v1/assets/dynamic-groups/preview', {
+      conditions: [{ field: dgForm.value.field, operator: dgForm.value.op, value: dgForm.value.value }],
+    })
+    dgPreviewHosts.value = data.items || []
+    ElMessage.success(`规则命中 ${dgPreviewHosts.value.length} 台主机`)
+  } catch (e) {
+    ElMessage.error(e instanceof ApiError ? e.message : String(e))
+  }
+}
+
+async function createDynamicGroup() {
+  try {
+    await api.post('/api/v1/assets/dynamic-groups', {
+      groupName: dgForm.value.groupName,
+      targetKind: 'host',
+      description: dgForm.value.description,
+      conditions: [{ field: dgForm.value.field, operator: dgForm.value.op, value: dgForm.value.value }],
+    })
+    ElMessage.success('动态分组已保存')
+    dgDlg.value = false
+    dgPreviewHosts.value = []
+    await loadAll()
+  } catch (e) {
+    ElMessage.error(e instanceof ApiError ? e.message : String(e))
+  }
+}
+
+async function deleteDynamicGroup(id: string) {
+  try {
+    await api.del(`/api/v1/assets/dynamic-groups/${id}`)
+    ElMessage.success('动态分组已删除')
+    await loadAll()
+  } catch (e) {
+    ElMessage.error(e instanceof ApiError ? e.message : String(e))
   }
 }
 
@@ -464,6 +593,8 @@ watch(dirTreeKind, () => {
       :badge="`${instances.length} 项资产`"
       :tabs="[
         { key: 'directory', label: '资产目录与树', count: instances.length },
+        { key: 'hosts', label: '独立主机台账', count: hosts.length },
+        { key: 'dyngroups', label: '动态分组', count: dynamicGroups.length },
         { key: 'topology', label: '拓扑可视化', count: topoEdges.length },
         { key: 'models', label: '模型与字段', count: models.length },
       ]"
@@ -478,7 +609,9 @@ watch(dirTreeKind, () => {
           <span>导入 Excel</span>
           <input type="file" accept=".xlsx" @change="onImportFile" />
         </label>
-        <el-button type="primary" @click="openCreateDialog"><Plus :size="14" /><span class="ks-gap">新建资产</span></el-button>
+        <el-button v-if="activeTab === 'hosts'" type="primary" @click="hostDlg = true"><Server :size="14" /><span class="ks-gap">登记主机</span></el-button>
+        <el-button v-else-if="activeTab === 'dyngroups'" type="primary" @click="dgDlg = true"><Plus :size="14" /><span class="ks-gap">新建动态分组</span></el-button>
+        <el-button v-else type="primary" @click="openCreateDialog"><Plus :size="14" /><span class="ks-gap">新建资产</span></el-button>
       </template>
     </KsBanner>
 
@@ -582,7 +715,65 @@ watch(dirTreeKind, () => {
       </section>
     </div>
 
-    <!-- Tab 2: Custom Styled KubeSphere Asset Topology -->
+    <!-- Tab 2: First-Class CMDB Hosts & Whitelisted Discovery -->
+    <div v-else-if="activeTab === 'hosts'" class="ki-card">
+      <div class="ki-card__title">
+        <span>一等公民主机台账（解绑业务模块不会删除物理主机记录，支持白名单只读采集）</span>
+        <el-button size="small" type="primary" @click="hostDlg = true"><Plus :size="12" /><span class="ks-gap-xs">登记主机</span></el-button>
+      </div>
+      <el-table :data="hosts" size="small" empty-text="暂无独立主机资产">
+        <el-table-column label="主机名 / IP" min-width="190">
+          <template #default="{ row }">
+            <div class="ks-cell-main">{{ row.host_name }}</div>
+            <div class="ks-sub ki-mono">{{ row.inner_ip }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="系统与架构" min-width="180">
+          <template #default="{ row }">{{ row.os_info || '-' }} · <span class="ki-mono">{{ row.os_arch }}</span></template>
+        </el-table-column>
+        <el-table-column label="配置规格" width="160">
+          <template #default="{ row }"><span class="ki-mono">{{ row.cpu_cores }}C / {{ Math.round((row.memory_mb || 0) / 1024) }}G / {{ row.disk_gb }}G</span></template>
+        </el-table-column>
+        <el-table-column label="关联节点" width="140">
+          <template #default="{ row }"><span class="ki-mono">{{ row.agent_id || '未绑定' }}</span></template>
+        </el-table-column>
+        <el-table-column label="操作" width="230">
+          <template #default="{ row }">
+            <div class="ki-row-actions">
+              <el-button size="small" type="primary" plain @click="triggerHostScan(row)"><Radar :size="12" /><span class="ks-gap-xs">采集</span></el-button>
+              <el-button size="small" @click="openDiscovery(row)">采集详情</el-button>
+              <el-button size="small" type="danger" plain @click="deleteHost(row)"><Trash2 :size="12" /></el-button>
+            </div>
+          </template>
+        </el-table-column>
+      </el-table>
+    </div>
+
+    <!-- Tab 3: Dynamic Groups -->
+    <div v-else-if="activeTab === 'dyngroups'" class="ki-card">
+      <div class="ki-card__title">
+        <span>动态分组规则（自动按主机属性实时匹配运维目标）</span>
+        <el-button size="small" type="primary" @click="dgDlg = true"><Plus :size="12" /><span class="ks-gap-xs">新建动态分组</span></el-button>
+      </div>
+      <el-table :data="dynamicGroups" size="small" empty-text="暂无动态分组规则">
+        <el-table-column prop="group_name" label="分组名称" width="180" />
+        <el-table-column prop="description" label="描述" min-width="180" />
+        <el-table-column label="匹配规则表达式" min-width="220">
+          <template #default="{ row }">
+            <span v-for="(c, idx) in row.conditions || []" :key="idx" class="ki-badge ks-pill-blue ki-mono ks-mr">
+              {{ c.field }} {{ c.operator }} {{ c.value }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="80">
+          <template #default="{ row }">
+            <el-button size="small" type="danger" plain @click="deleteDynamicGroup(row.group_id)"><Trash2 :size="12" /></el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </div>
+
+    <!-- Tab 4: Custom Styled KubeSphere Asset Topology -->
     <div v-else-if="activeTab === 'topology'" class="ki-card">
       <div class="ks-topo-head">
         <div class="ki-pill-tabs">
@@ -665,6 +856,81 @@ watch(dirTreeKind, () => {
         </el-table>
       </div>
     </div>
+
+    <!-- Host Discovery Drawer (Processes & OS Users) -->
+    <el-drawer v-model="discoveryDrawer" :title="`自动采集资产详情：${discoveryData?.host?.host_name || ''}`" size="620px">
+      <div v-if="discoveryData" class="ks-drawer-stack">
+        <div class="section-title">运行进程清单 ({{ discoveryData.processes?.length || 0 }})</div>
+        <el-table :data="discoveryData.processes || []" size="small" empty-text="尚未采集到运行进程，请点击「采集」按钮向在线节点发起只读采集">
+          <el-table-column prop="pid" label="PID" width="80" />
+          <el-table-column prop="proc_name" label="进程名" width="140"><template #default="{ row }"><span class="ki-mono">{{ row.proc_name }}</span></template></el-table-column>
+          <el-table-column prop="run_user" label="运行用户" width="100" />
+          <el-table-column prop="cmd_line" label="启动命令" min-width="200"><template #default="{ row }"><span class="ki-mono">{{ row.cmd_line }}</span></template></el-table-column>
+        </el-table>
+
+        <div class="section-title">操作系统账户 ({{ discoveryData.systemUsers?.length || 0 }}，仅只读元数据)</div>
+        <el-table :data="discoveryData.systemUsers || []" size="small" empty-text="暂无系统账户采集数据">
+          <el-table-column prop="os_username" label="用户名" width="130"><template #default="{ row }"><span class="ki-mono">{{ row.os_username }}</span></template></el-table-column>
+          <el-table-column prop="uid" label="UID" width="80" />
+          <el-table-column prop="home_dir" label="主目录" min-width="150"><template #default="{ row }"><span class="ki-mono">{{ row.home_dir }}</span></template></el-table-column>
+          <el-table-column prop="shell" label="Shell" width="130"><template #default="{ row }"><span class="ki-mono">{{ row.shell }}</span></template></el-table-column>
+        </el-table>
+      </div>
+    </el-drawer>
+
+    <!-- Create Host Modal -->
+    <el-dialog v-model="hostDlg" title="登记独立主机资产" width="520px">
+      <el-form label-position="top">
+        <div class="ks-two-form">
+          <el-form-item label="主机名" required><el-input v-model="hostForm.hostName" placeholder="例如: his-worker-03" /></el-form-item>
+          <el-form-item label="内网 IP" required><el-input v-model="hostForm.innerIp" placeholder="例如: 10.20.1.33" /></el-form-item>
+          <el-form-item label="系统架构"><el-input v-model="hostForm.osArch" /></el-form-item>
+          <el-form-item label="操作系统"><el-input v-model="hostForm.osInfo" /></el-form-item>
+          <el-form-item label="CPU 核数"><el-input-number v-model="hostForm.cpuCores" :min="1" :max="256" style="width: 100%" /></el-form-item>
+          <el-form-item label="内存 (MB)"><el-input-number v-model="hostForm.memoryMb" :min="512" :step="1024" style="width: 100%" /></el-form-item>
+        </div>
+        <el-form-item label="关联执行节点 (可选，用于一键采集)">
+          <el-select v-model="hostForm.agentId" clearable style="width: 100%">
+            <el-option v-for="n in onlineNodes" :key="n.node_id" :label="`${n.hostname} (${n.status})`" :value="n.node_id" />
+          </el-select>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="hostDlg = false">取消</el-button>
+        <el-button type="primary" @click="createHost">保存主机</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- Create Dynamic Group Modal -->
+    <el-dialog v-model="dgDlg" title="新建动态主机分组" width="520px">
+      <el-form label-position="top">
+        <el-form-item label="分组名称" required><el-input v-model="dgForm.groupName" placeholder="例如: 生产区 x86 应用主机" /></el-form-item>
+        <el-form-item label="说明"><el-input v-model="dgForm.description" /></el-form-item>
+        <div class="ks-two-form">
+          <el-form-item label="匹配属性">
+            <el-select v-model="dgForm.field" style="width: 100%">
+              <el-option label="系统架构 (os_arch)" value="os_arch" />
+              <el-option label="主机名 (host_name)" value="host_name" />
+              <el-option label="内网 IP (inner_ip)" value="inner_ip" />
+              <el-option label="操作系统 (os_info)" value="os_info" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="操作符">
+            <el-select v-model="dgForm.op" style="width: 100%">
+              <el-option label="包含 (contains)" value="contains" />
+              <el-option label="等于 (eq)" value="eq" />
+              <el-option label="不等于 (neq)" value="neq" />
+            </el-select>
+          </el-form-item>
+        </div>
+        <el-form-item label="匹配值" required><el-input v-model="dgForm.value" placeholder="例如: amd64" /></el-form-item>
+        <el-button size="small" @click="previewDynamicGroup">预览命中主机 ({{ dgPreviewHosts.length }})</el-button>
+      </el-form>
+      <template #footer>
+        <el-button @click="dgDlg = false">取消</el-button>
+        <el-button type="primary" @click="createDynamicGroup">保存动态分组</el-button>
+      </template>
+    </el-dialog>
 
     <!-- Asset Detail & Inline Edit Drawer -->
     <el-drawer v-model="detailDrawer" :title="detailInst?.name || '资产详情'" size="560px">

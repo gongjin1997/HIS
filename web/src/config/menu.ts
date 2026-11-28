@@ -17,7 +17,7 @@ export const TIER_META: Record<
 > = {
   platform: {
     title: '平台管理',
-    subtitle: '节点基础设施、企业空间、访问控制与操作审计',
+    subtitle: '节点执行面、企业空间、访问控制、动态网关与审计',
     defaultPath: '/platform/overview',
     icon: 'LayoutGrid',
   },
@@ -29,7 +29,7 @@ export const TIER_META: Record<
   },
   project: {
     title: '项目工作台',
-    subtitle: 'CMDB 资产拓扑、配置中心与发布编排',
+    subtitle: 'CMDB 资产、配置中心、制品与镜像、版本交付、发布编排与基础运维',
     defaultPath: '/project/overview',
     icon: 'Layers',
   },
@@ -42,17 +42,17 @@ export const TIER_MENUS: Record<ConsoleTier, KsNavGroup[]> = {
       items: [{ path: '/platform/overview', label: '运行总览', icon: 'Gauge' }],
     },
     {
-      title: '多租户与权限',
+      title: '多租户与治理',
       items: [
         { path: '/platform/tenants', label: '企业空间', icon: 'Building2' },
-        { path: '/platform/access', label: '访问控制', icon: 'ShieldCheck' },
+        { path: '/platform/access', label: '访问控制与风控', icon: 'ShieldCheck' },
       ],
     },
     {
-      title: '基础设施',
+      title: '基础设施与网关',
       items: [
-        { path: '/platform/nodes', label: '节点管理', icon: 'Server' },
-        { path: '/platform/gateway', label: '网关与制品', icon: 'Network' },
+        { path: '/platform/nodes', label: '节点与执行面', icon: 'Server' },
+        { path: '/platform/gateway', label: 'API 网关与监控', icon: 'Network' },
       ],
     },
     {
@@ -79,11 +79,19 @@ export const TIER_MENUS: Record<ConsoleTier, KsNavGroup[]> = {
       items: [{ path: '/project/overview', label: '应用概况', icon: 'Activity' }],
     },
     {
-      title: '运维与交付',
+      title: '资产与配置',
       items: [
         { path: '/project/assets', label: '资产库 (CMDB)', icon: 'GitFork' },
         { path: '/project/configs', label: '配置中心', icon: 'KeyRound' },
+        { path: '/project/artifacts', label: '制品与镜像', icon: 'Package' },
+      ],
+    },
+    {
+      title: '交付与运维',
+      items: [
+        { path: '/project/delivery', label: '版本交付中心', icon: 'Rocket' },
         { path: '/project/jobs', label: '发布编排', icon: 'Workflow' },
+        { path: '/project/ops', label: '基础运维作业', icon: 'TerminalSquare' },
       ],
     },
   ],

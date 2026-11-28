@@ -41,6 +41,7 @@ func newHarness(t *testing.T) *testHarness {
 		DBDriver:    "sqlite",
 		DBDSN:       filepath.Join(dir, "liveops-test.db"),
 		KeyringPath: filepath.Join(dir, "keyring.json"),
+		CASDir:      filepath.Join(dir, "cas"),
 		Clock:       clk,
 	})
 	if err != nil {
@@ -51,16 +52,19 @@ func newHarness(t *testing.T) *testHarness {
 	probeReg := probes.NewRegistry("liveops-api-test", "test", c.DB.Ping)
 	probeReg.MarkStarted()
 	h := httptransport.NewRouter(httptransport.Dependencies{
-		Identity: c.Identity,
-		Assets:   c.Assets,
-		Config:   c.Config,
-		Deploy:   c.Deploy,
-		Nodes:    c.Nodes,
-		Gateway:  c.Gateway,
-		Tokens:   c.Tokens,
-		Probes:   probeReg,
-		GWSecret: c.GWSecret,
-		Logger:   c.Logger,
+		Identity:   c.Identity,
+		Assets:     c.Assets,
+		Config:     c.Config,
+		Delivery:   c.Delivery,
+		Deploy:     c.Deploy,
+		Foundation: c.Foundation,
+		Nodes:      c.Nodes,
+		Gateway:    c.Gateway,
+		Codec:      c.Codec,
+		Tokens:     c.Tokens,
+		Probes:     probeReg,
+		GWSecret:   c.GWSecret,
+		Logger:     c.Logger,
 	})
 
 	loginRes, err := c.Identity.Login(context.Background(), "admin", "LiveOps#2026!", "127.0.0.1", "test-login")

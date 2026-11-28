@@ -18,27 +18,33 @@ import (
 	"github.com/kinstall/kinstall/internal/domain"
 	"github.com/kinstall/kinstall/internal/usecase/assets"
 	"github.com/kinstall/kinstall/internal/usecase/config"
+	"github.com/kinstall/kinstall/internal/usecase/delivery"
 	"github.com/kinstall/kinstall/internal/usecase/deploy"
+	"github.com/kinstall/kinstall/internal/usecase/foundation"
 	"github.com/kinstall/kinstall/internal/usecase/gateway"
 	"github.com/kinstall/kinstall/internal/usecase/identity"
 	"github.com/kinstall/kinstall/internal/usecase/nodes"
 	"github.com/kinstall/kinstall/pkg/platform/auth"
+	"github.com/kinstall/kinstall/pkg/platform/crypto"
 	"github.com/kinstall/kinstall/pkg/platform/httpx"
 	"github.com/kinstall/kinstall/pkg/platform/probes"
 )
 
 type Dependencies struct {
-	Identity *identity.Service
-	Assets   *assets.Service
-	Config   *config.Service
-	Deploy   *deploy.Service
-	Nodes    *nodes.Service
-	Gateway  *gateway.Service
-	Tokens   *auth.TokenManager
-	Probes   *probes.Registry
-	GWSecret []byte
-	StaticFS fs.FS
-	Logger   *slog.Logger
+	Identity   *identity.Service
+	Assets     *assets.Service
+	Config     *config.Service
+	Delivery   *delivery.Service
+	Deploy     *deploy.Service
+	Foundation *foundation.Service
+	Nodes      *nodes.Service
+	Gateway    *gateway.Service
+	Codec      *crypto.EnvelopeCodec
+	Tokens     *auth.TokenManager
+	Probes     *probes.Registry
+	GWSecret   []byte
+	StaticFS   fs.FS
+	Logger     *slog.Logger
 }
 
 type Server struct {
@@ -63,21 +69,30 @@ func NewRouter(deps Dependencies) http.Handler {
 		r.Get("/healthy", s.d.Probes.HandleLegacyHealthy)
 	}
 
-	// Public Authentication & Zero-Trust Outbound Node Enrollment / Heartbeat
+	// Public Authentication & Zero-Trust Outbound Node Enrollment / Heartbeat / Task Execution
 	r.Post("/api/v1/iam/auth/login", s.handleLogin)
 	r.Post("/api/v1/iam/auth/logout", s.handleLogout)
 	r.Post("/api/v1/nodes/enroll", s.handleNodeEnroll)
 	r.Post("/api/v1/nodes/{nodeId}/heartbeat", s.handleNodeHeartbeat)
 	r.Post("/api/v1/nodes/{nodeId}/distributions/{distId}/chunks", s.handleNodeChunkAck)
+	r.Get("/api/v1/nodes/{nodeId}/tasks/poll", s.handleNodePollTask)
+	r.Post("/api/v1/nodes/{nodeId}/tasks/{taskId}/output", s.handleNodeTaskOutput)
+	r.Post("/api/v1/nodes/{nodeId}/tasks/{taskId}/complete", s.handleNodeTaskComplete)
+	r.Get("/api/v1/nodes/{nodeId}/artifacts/{sha256}", s.handleNodeFetchArtifactCAS)
 
-	// Authenticated LiveOps v1 Control-Plane APIs (Default-Deny RBAC)
+	// Authenticated LiveOps v1 Control-Plane APIs & Dynamic Reverse Proxy (Default-Deny RBAC)
 	r.Group(func(pr chi.Router) {
 		pr.Use(auth.Authenticate(s.d.Tokens, s.d.GWSecret, s.d.Identity.ResolveScope, s.d.Identity.ResolveAppKey))
 
 		pr.Get("/api/v1/iam/auth/me", s.handleMe)
+		pr.Post("/api/v1/iam/auth/password", s.handleChangePassword)
 		pr.Get("/api/v1/platform/overview", s.handlePlatformOverview)
 
-		// IAM & Multi-Tenant Governance
+		// Domain 1: LiveOps Dynamic Reverse Proxy Runtime (Authenticated + GCRA + Circuit Breaker + Telemetry)
+		pr.HandleFunc("/proxy/{routeKey}", s.handleGatewayProxy)
+		pr.HandleFunc("/proxy/{routeKey}/*", s.handleGatewayProxy)
+
+		// Domain 2: IAM, AppCenter, RBAC, Dictionaries, ORC Risk Governance & Audit
 		pr.With(auth.RequirePerm(auth.PermIAMRead)).Get("/api/v1/iam/tenants", s.handleListTenants)
 		pr.With(auth.RequirePerm(auth.PermPlatformAdmin)).Post("/api/v1/iam/tenants", s.handleCreateTenant)
 		pr.With(auth.RequirePerm(auth.PermIAMRead)).Get("/api/v1/iam/apps", s.handleListApps)
@@ -91,13 +106,23 @@ func NewRouter(deps Dependencies) http.Handler {
 		pr.With(auth.RequirePerm(auth.PermIAMWrite)).Put("/api/v1/iam/projects/{projectId}/roles/{roleId}/permissions", s.handleReplaceProjectRolePerms)
 		pr.With(auth.RequirePerm(auth.PermIAMRead)).Get("/api/v1/iam/users", s.handleListUsers)
 		pr.With(auth.RequirePerm(auth.PermIAMWrite)).Post("/api/v1/iam/users", s.handleCreateUser)
+		pr.With(auth.RequirePerm(auth.PermIAMWrite)).Post("/api/v1/iam/users/{userId}/unlock", s.handleUnlockUser)
+		pr.With(auth.RequirePerm(auth.PermIAMWrite)).Put("/api/v1/iam/users/{userId}/roles", s.handleAssignUserRoles)
 		pr.With(auth.RequirePerm(auth.PermIAMRead)).Get("/api/v1/iam/roles", s.handleListRoles)
+		pr.With(auth.RequirePerm(auth.PermIAMRead)).Get("/api/v1/iam/permissions", s.handleListPermissions)
 		pr.With(auth.RequirePerm(auth.PermIAMRead)).Get("/api/v1/iam/route-policies", s.handleListRoutePolicies)
 		pr.With(auth.RequirePerm(auth.PermIAMWrite)).Post("/api/v1/iam/route-policies", s.handleUpsertRoutePolicy)
+		pr.With(auth.RequirePerm(auth.PermIAMRead)).Get("/api/v1/iam/dictionaries", s.handleListDictionaries)
+		pr.With(auth.RequirePerm(auth.PermIAMSysWrite)).Post("/api/v1/iam/dictionaries", s.handleUpsertDictionary)
+		pr.With(auth.RequirePerm(auth.PermIAMSysWrite)).Delete("/api/v1/iam/dictionaries/{dictId}", s.handleDeleteDictionary)
+		pr.With(auth.RequirePerm(auth.PermIAMRead)).Get("/api/v1/iam/orc/tickets", s.handleListORCTickets)
+		pr.With(auth.RequirePerm(auth.PermIAMORC)).Post("/api/v1/iam/orc/tickets", s.handleCreateORCTicket)
+		pr.With(auth.RequirePerm(auth.PermIAMWrite)).Post("/api/v1/iam/orc/tickets/{ticketId}/decide", s.handleDecideORCTicket)
+		pr.With(auth.RequirePerm(auth.PermIAMORC)).Post("/api/v1/iam/orc/verify", s.handleVerifyORCTicket)
 		pr.With(auth.RequirePerm(auth.PermIAMAuditRead)).Get("/api/v1/iam/audit/logs", s.handleListAuditLogs)
 		pr.With(auth.RequirePerm(auth.PermIAMAuditVerify)).Post("/api/v1/iam/audit/verify", s.handleVerifyAuditChain)
 
-		// Assets — CMDB Meta-Models, Instances, Dual Topology & Native Excelize
+		// Domain 3: Dynamic Meta-Model CMDB, Dual Topology, First-Class Hosts, Discovery & Dynamic Groups
 		pr.With(auth.RequirePerm(auth.PermAssetsRead)).Get("/api/v1/assets/models", s.handleListAssetModels)
 		pr.With(auth.RequirePerm(auth.PermAssetsWrite)).Post("/api/v1/assets/models", s.handleCreateAssetModel)
 		pr.With(auth.RequirePerm(auth.PermAssetsRead)).Get("/api/v1/assets/relation-types", s.handleListRelationTypes)
@@ -113,8 +138,19 @@ func NewRouter(deps Dependencies) http.Handler {
 		pr.With(auth.RequirePerm(auth.PermAssetsRead)).Get("/api/v1/assets/models/{modelId}/export.xlsx", s.handleExportXLSX)
 		pr.With(auth.RequirePerm(auth.PermAssetsRead)).Get("/api/v1/assets/models/{modelId}/template.xlsx", s.handleExportTemplateXLSX)
 		pr.With(auth.RequirePerm(auth.PermAssetsWrite)).Post("/api/v1/assets/models/{modelId}/import.xlsx", s.handleImportXLSX)
+		pr.With(auth.RequirePerm(auth.PermAssetsRead)).Get("/api/v1/assets/hosts", s.handleListCMDBHosts)
+		pr.With(auth.RequirePerm(auth.PermAssetsWrite)).Post("/api/v1/assets/hosts", s.handleCreateCMDBHost)
+		pr.With(auth.RequirePerm(auth.PermAssetsWrite)).Delete("/api/v1/assets/hosts/{hostId}", s.handleDeleteCMDBHost)
+		pr.With(auth.RequirePerm(auth.PermAssetsWrite)).Put("/api/v1/assets/hosts/{hostId}/modules", s.handleBindHostModules)
+		pr.With(auth.RequirePerm(auth.PermAssetsScan)).Post("/api/v1/assets/hosts/{hostId}/scan", s.handleScanCMDBHost)
+		pr.With(auth.RequirePerm(auth.PermAssetsRead)).Get("/api/v1/assets/hosts/{hostId}/discovery", s.handleGetHostDiscovery)
+		pr.With(auth.RequirePerm(auth.PermAssetsRead)).Get("/api/v1/assets/dynamic-groups", s.handleListDynamicGroups)
+		pr.With(auth.RequirePerm(auth.PermAssetsWrite)).Post("/api/v1/assets/dynamic-groups", s.handleCreateDynamicGroup)
+		pr.With(auth.RequirePerm(auth.PermAssetsWrite)).Delete("/api/v1/assets/dynamic-groups/{groupId}", s.handleDeleteDynamicGroup)
+		pr.With(auth.RequirePerm(auth.PermAssetsRead)).Post("/api/v1/assets/dynamic-groups/preview", s.handlePreviewDynamicGroup)
+		pr.With(auth.RequirePerm(auth.PermAssetsRead)).Get("/api/v1/assets/statistics", s.handleAssetStatistics)
 
-		// Config & Environments — KMS Secrets, Optimistic Locking & Conflict ViewCheck
+		// Domain 4: Unified Versioned Config & KMS Secret Center (5-Env, ETag Watch, Clone, Rollback, Params)
 		pr.With(auth.RequirePerm(auth.PermConfigRead)).Get("/api/v1/config/configurations", s.handleListConfigs)
 		pr.With(auth.RequirePerm(auth.PermConfigWrite)).Post("/api/v1/config/configurations", s.handleCreateConfig)
 		pr.With(auth.RequirePerm(auth.PermConfigRead)).Get("/api/v1/config/configurations/{cfgId}", s.handleGetConfig)
@@ -122,19 +158,85 @@ func NewRouter(deps Dependencies) http.Handler {
 		pr.With(auth.RequirePerm(auth.PermConfigWrite)).Delete("/api/v1/config/configurations/{cfgId}", s.handleDeleteConfig)
 		pr.With(auth.RequirePerm(auth.PermConfigRead)).Get("/api/v1/config/configurations/{cfgId}/history", s.handleListConfigHistory)
 		pr.With(auth.RequirePerm(auth.PermConfigReveal)).Post("/api/v1/config/configurations/{cfgId}/reveal", s.handleRevealConfigSecret)
+		pr.With(auth.RequirePerm(auth.PermConfigWrite)).Post("/api/v1/config/configurations/{cfgId}/clone", s.handleCloneConfig)
+		pr.With(auth.RequirePerm(auth.PermConfigWrite)).Post("/api/v1/config/configurations/{cfgId}/rollback", s.handleRollbackConfig)
+		pr.With(auth.RequirePerm(auth.PermConfigRead)).Get("/api/v1/config/watch/{cfgId}", s.handleWatchConfig)
 		pr.With(auth.RequirePerm(auth.PermConfigRead)).Get("/api/v1/config/environments", s.handleListEnvs)
 		pr.With(auth.RequirePerm(auth.PermConfigWrite)).Post("/api/v1/config/environments", s.handleCreateEnv)
 		pr.With(auth.RequirePerm(auth.PermConfigWrite)).Put("/api/v1/config/environments/{envId}/members", s.handleUpdateEnvMembers)
 		pr.With(auth.RequirePerm(auth.PermConfigRead)).Get("/api/v1/config/environments/{envId}/viewcheck", s.handleViewCheckEnv)
+		pr.With(auth.RequirePerm(auth.PermConfigRead)).Get("/api/v1/config/parameters", s.handleListConfigParams)
+		pr.With(auth.RequirePerm(auth.PermConfigWrite)).Post("/api/v1/config/parameters", s.handleUpsertConfigParam)
+		pr.With(auth.RequirePerm(auth.PermConfigWrite)).Delete("/api/v1/config/parameters/{paramId}", s.handleDeleteConfigParam)
 
-		// Deploy Jobs & Strict SSE Timeline (D01-D19, U01-U09)
+		// Domain 5: IaC Model Orchestration, K8s Specs, 3-Level Merge, Cert Vault, Kitting & Batch/M1/M2/M3 Delivery
+		if s.d.Delivery != nil {
+			pr.With(auth.RequirePerm(auth.PermDeliveryRead)).Get("/api/v1/delivery/iac-models", s.handleListIaCModels)
+			pr.With(auth.RequirePerm(auth.PermDeliveryWrite)).Post("/api/v1/delivery/iac-models", s.handleUpsertIaCModel)
+			pr.With(auth.RequirePerm(auth.PermDeliveryWrite)).Delete("/api/v1/delivery/iac-models/{iacModelId}", s.handleDeleteIaCModel)
+			pr.With(auth.RequirePerm(auth.PermDeliveryRead)).Get("/api/v1/delivery/specs", s.handleListServiceSpecs)
+			pr.With(auth.RequirePerm(auth.PermDeliveryWrite)).Post("/api/v1/delivery/specs", s.handleUpsertServiceSpec)
+			pr.With(auth.RequirePerm(auth.PermDeliveryWrite)).Delete("/api/v1/delivery/specs/{specId}", s.handleDeleteServiceSpec)
+			pr.With(auth.RequirePerm(auth.PermDeliveryRead)).Get("/api/v1/delivery/parameters/merged", s.handleMergedParameters)
+			pr.With(auth.RequirePerm(auth.PermDeliveryRead)).Get("/api/v1/delivery/certs", s.handleListCerts)
+			pr.With(auth.RequirePerm(auth.PermDeliveryWrite)).Post("/api/v1/delivery/certs", s.handleUploadCert)
+			pr.With(auth.RequirePerm(auth.PermDeliveryWrite)).Delete("/api/v1/delivery/certs/{certId}", s.handleDeleteCert)
+			pr.With(auth.RequirePerm(auth.PermDeliveryRead)).Get("/api/v1/delivery/kitting/rulesets", s.handleListKittingRulesets)
+			pr.With(auth.RequirePerm(auth.PermDeliveryWrite)).Post("/api/v1/delivery/kitting/rulesets", s.handleCreateKittingRuleset)
+			pr.With(auth.RequirePerm(auth.PermDeliveryRead)).Post("/api/v1/delivery/kitting/resolve", s.handleResolveKitting)
+			pr.With(auth.RequirePerm(auth.PermDeliveryRead)).Get("/api/v1/delivery/projects", s.handleListDeliveryProjects)
+			pr.With(auth.RequirePerm(auth.PermDeliveryWrite)).Post("/api/v1/delivery/projects", s.handleCreateDeliveryProject)
+			pr.With(auth.RequirePerm(auth.PermDeliveryRead)).Get("/api/v1/delivery/projects/{deliveryId}", s.handleGetDeliveryProject)
+			pr.With(auth.RequirePerm(auth.PermDeliveryExec)).Post("/api/v1/delivery/projects/{deliveryId}/preflight", s.handlePreflightDeliveryProject)
+			pr.With(auth.RequirePerm(auth.PermDeliveryExec)).Post("/api/v1/delivery/projects/{deliveryId}/start", s.handleStartDeliveryProject)
+			pr.With(auth.RequirePerm(auth.PermDeliveryExec)).Post("/api/v1/delivery/projects/{deliveryId}/resume", s.handleResumeDeliveryProject)
+			pr.With(auth.RequirePerm(auth.PermDeliveryExec)).Post("/api/v1/delivery/projects/{deliveryId}/cancel", s.handleCancelDeliveryProject)
+			pr.With(auth.RequirePerm(auth.PermDeliveryExec)).Post("/api/v1/delivery/projects/{deliveryId}/tasks/{taskId}/retry", s.handleRetryDeliveryTask)
+		}
+
+		// Domain 6: Explicit Kahn DAG App Deploy, Models, Groups, SSE Timeline & Cloud Stacks
 		pr.With(auth.RequirePerm(auth.PermDeployJobRead)).Get("/api/v1/deploy/jobs", s.handleListDeployJobs)
 		pr.With(auth.RequirePerm(auth.PermDeployJobSubmit)).Post("/api/v1/deploy/jobs", s.handleSubmitDeployJob)
 		pr.With(auth.RequirePerm(auth.PermDeployJobRead)).Get("/api/v1/deploy/jobs/{jobId}", s.handleGetDeployJob)
 		pr.With(auth.RequirePerm(auth.PermDeployJobCancel)).Post("/api/v1/deploy/jobs/{jobId}/cancel", s.handleCancelDeployJob)
+		pr.With(auth.RequirePerm(auth.PermDeployJobSubmit)).Post("/api/v1/deploy/jobs/{jobId}/pause", s.handlePauseDeployJob)
+		pr.With(auth.RequirePerm(auth.PermDeployJobSubmit)).Post("/api/v1/deploy/jobs/{jobId}/resume", s.handleResumeDeployJob)
+		pr.With(auth.RequirePerm(auth.PermDeployJobSubmit)).Post("/api/v1/deploy/jobs/{jobId}/rollback", s.handleRollbackDeployJob)
 		pr.With(auth.RequirePerm(auth.PermDeployJobObserve)).Get("/api/v1/deploy/jobs/{jobId}/events", s.handleDeployJobSSE)
+		pr.With(auth.RequirePerm(auth.PermDeployJobRead)).Get("/api/v1/deploy/models", s.handleListDeployModels)
+		pr.With(auth.RequirePerm(auth.PermDeployModelWrite)).Post("/api/v1/deploy/models", s.handleCreateDeployModel)
+		pr.With(auth.RequirePerm(auth.PermDeployJobRead)).Get("/api/v1/deploy/groups", s.handleListDeployGroups)
+		pr.With(auth.RequirePerm(auth.PermDeployModelWrite)).Post("/api/v1/deploy/groups", s.handleCreateDeployGroup)
+		pr.With(auth.RequirePerm(auth.PermDeployJobSubmit)).Post("/api/v1/deploy/groups/{groupId}/run", s.handleRunDeployGroup)
+		pr.With(auth.RequirePerm(auth.PermDeployJobRead)).Get("/api/v1/deploy/cloud-accounts", s.handleListCloudAccounts)
+		pr.With(auth.RequirePerm(auth.PermDeployStackExec)).Post("/api/v1/deploy/cloud-accounts", s.handleCreateCloudAccount)
+		pr.With(auth.RequirePerm(auth.PermDeployJobRead)).Get("/api/v1/deploy/stacks", s.handleListResourceStacks)
+		pr.With(auth.RequirePerm(auth.PermDeployStackExec)).Post("/api/v1/deploy/stacks", s.handleCreateResourceStack)
+		pr.With(auth.RequirePerm(auth.PermDeployStackExec)).Post("/api/v1/deploy/stacks/{stackId}/apply", s.handleApplyResourceStack)
 
-		// Zero-Trust Nodes Fleet Admin
+		// Domain 7: BasicOM Ops Jobs, SoftStore CAS & Native Go OCI Image Engine
+		if s.d.Foundation != nil {
+			pr.With(auth.RequirePerm(auth.PermFoundationRead)).Get("/api/v1/foundation/scripts", s.handleListOpsScripts)
+			pr.With(auth.RequirePerm(auth.PermFoundationWrite)).Post("/api/v1/foundation/scripts", s.handleCreateOpsScript)
+			pr.With(auth.RequirePerm(auth.PermFoundationWrite)).Delete("/api/v1/foundation/scripts/{scriptId}", s.handleDeleteOpsScript)
+			pr.With(auth.RequirePerm(auth.PermFoundationExec)).Post("/api/v1/foundation/basicom/run-script", s.handleRunBasicOMScript)
+			pr.With(auth.RequirePerm(auth.PermFoundationExec)).Post("/api/v1/foundation/basicom/send-file", s.handleRunBasicOMTransfer)
+			pr.With(auth.RequirePerm(auth.PermFoundationExec)).Post("/api/v1/foundation/probes/tcp", s.handleRunTCPProbe)
+			pr.With(auth.RequirePerm(auth.PermFoundationRead)).Get("/api/v1/foundation/basicom/jobs", s.handleListBasicOMJobs)
+			pr.With(auth.RequirePerm(auth.PermFoundationRead)).Get("/api/v1/foundation/basicom/jobs/{jobId}", s.handleGetBasicOMJob)
+			pr.With(auth.RequirePerm(auth.PermFoundationRead)).Get("/api/v1/foundation/basicom/stats", s.handleBasicOMMonthlyStats)
+			pr.With(auth.RequirePerm(auth.PermFoundationWrite)).Post("/api/v1/foundation/artifacts/upload", s.handleUploadArtifactCAS)
+			pr.With(auth.RequirePerm(auth.PermFoundationRead)).Get("/api/v1/foundation/artifacts/{fileId}/download", s.handleDownloadArtifactCAS)
+			pr.With(auth.RequirePerm(auth.PermFoundationRead)).Get("/api/v1/foundation/artifacts/detailed", s.handleListArtifactsDetailed)
+			pr.With(auth.RequirePerm(auth.PermFoundationRead)).Get("/api/v1/foundation/artifacts/releases", s.handleListArtifactReleases)
+			pr.With(auth.RequirePerm(auth.PermFoundationWrite)).Post("/api/v1/foundation/artifacts/{fileId}/verify-strict", s.handleVerifyArtifactFailClosed)
+			pr.With(auth.RequirePerm(auth.PermFoundationRead)).Get("/api/v1/foundation/oci/registries", s.handleListOCIRegistries)
+			pr.With(auth.RequirePerm(auth.PermFoundationWrite)).Post("/api/v1/foundation/oci/registries", s.handleCreateOCIRegistry)
+			pr.With(auth.RequirePerm(auth.PermFoundationRead)).Get("/api/v1/foundation/oci/jobs", s.handleListOCIJobs)
+			pr.With(auth.RequirePerm(auth.PermFoundationOCI)).Post("/api/v1/foundation/oci/push", s.handleRunOCIPush)
+		}
+
+		// Domain 8: Zero-Trust Multi-Zone Nodes, Relays, Host Groups & Exec Tasks Fleet Admin
 		pr.With(auth.RequirePerm(auth.PermNodesRead)).Get("/api/v1/nodes", s.handleListNodes)
 		pr.With(auth.RequirePerm(auth.PermNodesAdmin)).Post("/api/v1/nodes/enroll-tokens", s.handleIssueEnrollToken)
 		pr.With(auth.RequirePerm(auth.PermNodesAdmin)).Post("/api/v1/nodes/{nodeId}/rotate-credential", s.handleRotateNodeCred)
@@ -142,14 +244,27 @@ func NewRouter(deps Dependencies) http.Handler {
 		pr.With(auth.RequirePerm(auth.PermNodesAdmin)).Post("/api/v1/nodes/{nodeId}/unisolate", s.handleUnisolateNode)
 		pr.With(auth.RequirePerm(auth.PermNodesAdmin)).Post("/api/v1/nodes/{nodeId}/revoke", s.handleRevokeNode)
 		pr.With(auth.RequirePerm(auth.PermNodesAdmin)).Post("/api/v1/nodes/distributions", s.handleCreateDistribution)
+		pr.With(auth.RequirePerm(auth.PermNodesRead)).Get("/api/v1/exec/relays", s.handleListRelays)
+		pr.With(auth.RequirePerm(auth.PermNodesAdmin)).Post("/api/v1/exec/relays", s.handleRegisterRelay)
+		pr.With(auth.RequirePerm(auth.PermNodesRead)).Get("/api/v1/exec/host-groups", s.handleListHostGroups)
+		pr.With(auth.RequirePerm(auth.PermNodesAdmin)).Post("/api/v1/exec/host-groups", s.handleCreateHostGroup)
+		pr.With(auth.RequirePerm(auth.PermNodesAdmin)).Put("/api/v1/exec/host-groups/{groupId}/members", s.handleSetHostGroupMembers)
+		pr.With(auth.RequirePerm(auth.PermNodesAdmin)).Delete("/api/v1/exec/host-groups/{groupId}", s.handleDeleteHostGroup)
+		pr.With(auth.RequirePerm(auth.PermNodesRead)).Get("/api/v1/exec/tasks", s.handleListExecTasks)
 
-		// Dynamic Gateway & Artifact Integrity (G01-G05)
+		// Domain 1 Admin: Dynamic Gateway Routes, Batch Grant, Sandbox, Telemetry & Artifact Integrity
 		pr.With(auth.RequirePerm(auth.PermGatewayRead)).Get("/api/v1/gateway/routers", s.handleListRouters)
 		pr.With(auth.RequirePerm(auth.PermGatewayWrite)).Post("/api/v1/gateway/routers", s.handleCreateRouter)
-		pr.With(auth.RequirePerm(auth.PermGatewayRead)).Get("/api/v1/gateway/routes", s.handleListRoutes)
+		pr.With(auth.RequirePerm(auth.PermGatewayRead)).Get("/api/v1/gateway/routes", s.handleListRoutesDetailed)
 		pr.With(auth.RequirePerm(auth.PermGatewayWrite)).Post("/api/v1/gateway/routes", s.handleCreateRoute)
 		pr.With(auth.RequirePerm(auth.PermGatewayWrite)).Post("/api/v1/gateway/routes/{routeId}/set-default", s.handleSwitchDefaultRoute)
+		pr.With(auth.RequirePerm(auth.PermGatewayWrite)).Put("/api/v1/gateway/routes/batch-grant", s.handleBatchGrantRoutes)
+		pr.With(auth.RequirePerm(auth.PermGatewaySandbox)).Post("/api/v1/gateway/sandbox/test", s.handleGatewaySandboxTest)
 		pr.With(auth.RequirePerm(auth.PermGatewayMonitor)).Get("/api/v1/gateway/telemetry", s.handleListGatewayTelemetry)
+		pr.With(auth.RequirePerm(auth.PermGatewayMonitor)).Get("/api/v1/gateway/telemetry/logs", s.handleGatewayCallLogs)
+		pr.With(auth.RequirePerm(auth.PermGatewayMonitor)).Get("/api/v1/gateway/telemetry/summary", s.handleGatewayMetricsSummary)
+		pr.With(auth.RequirePerm(auth.PermGatewayMonitor)).Get("/api/v1/gateway/monitor-views", s.handleListMonitorViews)
+		pr.With(auth.RequirePerm(auth.PermGatewayWrite)).Post("/api/v1/gateway/monitor-views", s.handleCreateMonitorView)
 		pr.With(auth.RequirePerm(auth.PermGatewayRead)).Get("/api/v1/artifacts/files", s.handleListArtifactFiles)
 		pr.With(auth.RequirePerm(auth.PermGatewayWrite)).Post("/api/v1/artifacts/files", s.handleCreateArtifactFile)
 		pr.With(auth.RequirePerm(auth.PermGatewayWrite)).Post("/api/v1/artifacts/files/{fileId}/verify", s.handleVerifyArtifactFile)
@@ -165,7 +280,7 @@ func NewRouter(deps Dependencies) http.Handler {
 }
 
 func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, "/api/") {
+	if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/proxy/") {
 		httpx.WriteError(w, http.StatusNotFound, "API_NOT_FOUND", "接口路径不存在", nil)
 		return
 	}
@@ -282,15 +397,39 @@ func (s *Server) handlePlatformOverview(w http.ResponseWriter, r *http.Request) 
 	apps, _ := s.d.Identity.ListApps(r.Context(), scope.TenantID)
 	projects, _ := s.d.Identity.ListProjects(r.Context(), scope)
 	users, _ := s.d.Identity.ListUsers(r.Context(), scope.TenantID)
-	allNodes, _ := s.d.Nodes.ListNodes(r.Context(), domain.Scope{TenantID: scope.TenantID})
+	allNodes, _ := s.d.Nodes.ListNodesDetailed(r.Context(), domain.Scope{TenantID: scope.TenantID})
+	relays, _ := s.d.Nodes.ListRelays(r.Context(), domain.Scope{TenantID: scope.TenantID})
 	models, _ := s.d.Assets.ListModels(r.Context(), scope)
 	instances, _ := s.d.Assets.ListInstances(r.Context(), scope, "", "")
+	hosts, _ := s.d.Assets.ListHosts(r.Context(), scope, "")
 	configs, _ := s.d.Config.ListConfigurations(r.Context(), scope, "")
 	envs, _ := s.d.Config.ListEnvironments(r.Context(), scope, "")
 	jobs, _ := s.d.Deploy.ListJobs(r.Context(), scope, "", 20)
 	routers, routeVer, _ := s.d.Gateway.ListRouters(r.Context(), scope)
-	routes, _, _ := s.d.Gateway.ListRoutes(r.Context(), scope, "")
+	routes, _, _ := s.d.Gateway.ListRoutesDetailed(r.Context(), scope, "")
 	auditRes, _ := s.d.Identity.VerifyAuditChain(r.Context())
+	orcTickets, _ := s.d.Identity.ListORCTickets(r.Context(), scope.TenantID, "")
+
+	var deliveryCount, expiringCerts, scriptsCount, artifactsCount, basicOMCount int
+	if s.d.Delivery != nil {
+		if dps, err := s.d.Delivery.ListDeliveryProjects(r.Context(), scope); err == nil {
+			deliveryCount = len(dps)
+		}
+		if certs, err := s.d.Delivery.ListCerts(r.Context(), scope, 180); err == nil {
+			expiringCerts = len(certs)
+		}
+	}
+	if s.d.Foundation != nil {
+		if scrs, err := s.d.Foundation.ListOpsScripts(r.Context(), scope); err == nil {
+			scriptsCount = len(scrs)
+		}
+		if arts, err := s.d.Foundation.ListArtifactFilesDetailed(r.Context(), scope); err == nil {
+			artifactsCount = len(arts)
+		}
+		if bjobs, err := s.d.Foundation.ListBasicOMJobs(r.Context(), scope, 50); err == nil {
+			basicOMCount = len(bjobs)
+		}
+	}
 
 	onlineNodes := 0
 	for _, n := range allNodes {
@@ -307,19 +446,27 @@ func (s *Server) handlePlatformOverview(w http.ResponseWriter, r *http.Request) 
 		"context": tc,
 		"probes":  probeSnap,
 		"counts": map[string]any{
-			"tenants":     len(tenants),
-			"apps":        len(apps),
-			"projects":    len(projects),
-			"users":       len(users),
-			"nodes":       len(allNodes),
-			"nodesOnline": onlineNodes,
-			"cmdbModels":  len(models),
-			"cmdbAssets":  len(instances),
-			"configs":     len(configs),
-			"envs":        len(envs),
-			"jobs":        len(jobs),
-			"routers":     len(routers),
-			"routes":      len(routes),
+			"tenants":          len(tenants),
+			"apps":             len(apps),
+			"projects":         len(projects),
+			"users":            len(users),
+			"nodes":            len(allNodes),
+			"nodesOnline":      onlineNodes,
+			"relays":           len(relays),
+			"cmdbModels":       len(models),
+			"cmdbAssets":       len(instances),
+			"cmdbHosts":        len(hosts),
+			"configs":          len(configs),
+			"envs":             len(envs),
+			"jobs":             len(jobs),
+			"routers":          len(routers),
+			"routes":           len(routes),
+			"orcTickets":       len(orcTickets),
+			"deliveryProjects": deliveryCount,
+			"expiringCerts":    expiringCerts,
+			"opsScripts":       scriptsCount,
+			"artifacts":        artifactsCount,
+			"basicomJobs":      basicOMCount,
 		},
 		"routeVersion": routeVer,
 		"auditChain":   auditRes,

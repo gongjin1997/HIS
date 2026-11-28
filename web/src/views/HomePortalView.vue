@@ -11,8 +11,11 @@ import {
   GitFork,
   KeyRound,
   Network,
+  Package,
+  Rocket,
   Server,
   ShieldCheck,
+  TerminalSquare,
   Workflow,
 } from 'lucide-vue-next'
 import { api } from '@/api/client'
@@ -26,10 +29,16 @@ interface PortalOverview {
     projects: number
     nodes: number
     nodesOnline: number
+    relays: number
     cmdbAssets: number
+    cmdbHosts: number
     configs: number
     jobs: number
     routes: number
+    deliveryProjects: number
+    artifacts: number
+    opsScripts: number
+    orcTickets: number
   }
   auditChain: { valid: boolean; total: number }
 }
@@ -67,7 +76,7 @@ onMounted(load)
         </div>
         <h1 class="ks-hero__title">你好，{{ scope.context?.displayName || '管理员' }}</h1>
         <p class="ks-hero__sub">
-          欢迎使用 LiveOps 云原生运维治理平台。请选择企业空间或项目工作台开始日常资产、配置与发布管理。
+          欢迎使用 LiveOps 企业级云原生运维治理平台，覆盖 CMDB、配置中心、制品镜像、版本交付、发布编排、基础运维、节点执行面与动态 API 网关。
         </p>
       </div>
 
@@ -77,36 +86,36 @@ onMounted(load)
           <div class="ks-hero-stat__label">企业空间</div>
         </div>
         <div class="ks-hero-stat">
-          <div class="ks-hero-stat__val ki-num">{{ overview?.counts.cmdbAssets ?? 0 }}</div>
-          <div class="ks-hero-stat__label">纳管资产</div>
+          <div class="ks-hero-stat__val ki-num">{{ (overview?.counts.cmdbAssets ?? 0) + (overview?.counts.cmdbHosts ?? 0) }}</div>
+          <div class="ks-hero-stat__label">CMDB 资产与主机</div>
         </div>
         <div class="ks-hero-stat">
-          <div class="ks-hero-stat__val ki-num">{{ overview?.counts.configs ?? 0 }}</div>
-          <div class="ks-hero-stat__label">配置集</div>
+          <div class="ks-hero-stat__val ki-num">{{ overview?.counts.deliveryProjects ?? 0 }}</div>
+          <div class="ks-hero-stat__label">版本交付单</div>
         </div>
         <div class="ks-hero-stat">
-          <div class="ks-hero-stat__val ki-num">{{ overview?.counts.nodes ?? 0 }}</div>
-          <div class="ks-hero-stat__label">接入节点</div>
+          <div class="ks-hero-stat__val ki-num">{{ overview?.counts.nodesOnline ?? 0 }}/{{ overview?.counts.nodes ?? 0 }}</div>
+          <div class="ks-hero-stat__label">在线执行节点</div>
         </div>
       </div>
     </section>
 
-    <!-- Section 1: Quick Project Workbench Shortcuts -->
+    <!-- Section 1: Quick Project Workbench Shortcuts (All 6 LiveOps Workbench Domains) -->
     <section class="ks-section">
       <div class="ks-section__head">
         <div>
-          <h2 class="ks-section__title">常用工作台</h2>
-          <p class="ks-section__desc">直达当前项目核心运维能力：CMDB 资产、配置中心与发布编排</p>
+          <h2 class="ks-section__title">常用项目工作台</h2>
+          <p class="ks-section__desc">直达当前项目全生命周期核心运维与交付能力</p>
         </div>
-        <el-button size="small" @click="router.push('/project/overview')">进入当前项目</el-button>
+        <el-button size="small" @click="router.push('/project/overview')">进入项目概览</el-button>
       </div>
 
       <div class="ks-entry-grid ks-entry-grid--3">
         <button type="button" class="ks-entry-card" @click="enterProject(scope.projectId, '/project/assets')">
           <div class="ks-entry-card__icon ks-icon--ok"><GitFork :size="20" /></div>
           <div class="ks-entry-card__body">
-            <div class="ks-entry-card__title">配置管理数据库 (CMDB)</div>
-            <div class="ks-entry-card__desc">业务/资源双视角树形目录、模型字段与 Excel 批量导入导出</div>
+            <div class="ks-entry-card__title">资产库 (CMDB)</div>
+            <div class="ks-entry-card__desc">双视角目录树、独立主机台账、只读资产采集与动态分组</div>
           </div>
           <ArrowRight :size="16" class="ks-entry-card__arrow" />
         </button>
@@ -114,8 +123,26 @@ onMounted(load)
         <button type="button" class="ks-entry-card" @click="enterProject(scope.projectId, '/project/configs')">
           <div class="ks-entry-card__icon ks-icon--blue"><KeyRound :size="20" /></div>
           <div class="ks-entry-card__body">
-            <div class="ks-entry-card__title">配置中心与环境管理</div>
-            <div class="ks-entry-card__desc">加密凭证管理、版本历史对比回滚与多环境配置冲突检测</div>
+            <div class="ks-entry-card__title">配置与参数中心</div>
+            <div class="ks-entry-card__desc">五套环境隔离、加密密文查阅、跨环境脱敏克隆与版本回滚</div>
+          </div>
+          <ArrowRight :size="16" class="ks-entry-card__arrow" />
+        </button>
+
+        <button type="button" class="ks-entry-card" @click="enterProject(scope.projectId, '/project/artifacts')">
+          <div class="ks-entry-card__icon ks-icon--ok"><Package :size="20" /></div>
+          <div class="ks-entry-card__body">
+            <div class="ks-entry-card__title">软件制品与 OCI 镜像</div>
+            <div class="ks-entry-card__desc">内容寻址去重存储、数字签名严格验签与原生架构校验推送</div>
+          </div>
+          <ArrowRight :size="16" class="ks-entry-card__arrow" />
+        </button>
+
+        <button type="button" class="ks-entry-card" @click="enterProject(scope.projectId, '/project/delivery')">
+          <div class="ks-entry-card__icon ks-icon--blue"><Rocket :size="20" /></div>
+          <div class="ks-entry-card__body">
+            <div class="ks-entry-card__title">版本交付中心</div>
+            <div class="ks-entry-card__desc">IaC 模板、三级参数合并、X.509 证书巡检与多模式分批交付</div>
           </div>
           <ArrowRight :size="16" class="ks-entry-card__arrow" />
         </button>
@@ -123,15 +150,24 @@ onMounted(load)
         <button type="button" class="ks-entry-card" @click="enterProject(scope.projectId, '/project/jobs')">
           <div class="ks-entry-card__icon ks-icon--ok"><Workflow :size="20" /></div>
           <div class="ks-entry-card__body">
-            <div class="ks-entry-card__title">发布与作业编排</div>
-            <div class="ks-entry-card__desc">可视化多阶段并发流水线、任务重试控制与实时执行日志</div>
+            <div class="ks-entry-card__title">发布编排与云资源栈</div>
+            <div class="ks-entry-card__desc">可视化多阶段流水线、暂停/回滚控制、实时日志与多云编排</div>
+          </div>
+          <ArrowRight :size="16" class="ks-entry-card__arrow" />
+        </button>
+
+        <button type="button" class="ks-entry-card" @click="enterProject(scope.projectId, '/project/ops')">
+          <div class="ks-entry-card__icon ks-icon--blue"><TerminalSquare :size="20" /></div>
+          <div class="ks-entry-card__body">
+            <div class="ks-entry-card__title">基础运维作业</div>
+            <div class="ks-entry-card__desc">风控签名脚本库、批量脚本执行、受控文件分发与 TCP 拨测</div>
           </div>
           <ArrowRight :size="16" class="ks-entry-card__arrow" />
         </button>
       </div>
     </section>
 
-    <!-- Section 2: Enterprise Workspaces (KubeSphere Signature Workspace Cards) -->
+    <!-- Section 2: Enterprise Workspaces -->
     <section class="ks-section">
       <div class="ks-section__head">
         <div>
@@ -172,8 +208,8 @@ onMounted(load)
     <section class="ks-section">
       <div class="ks-section__head">
         <div>
-          <h2 class="ks-section__title">平台管理</h2>
-          <p class="ks-section__desc">面向平台管理员的节点基础设施、访问控制、网关与操作审计</p>
+          <h2 class="ks-section__title">平台治理与基础设施</h2>
+          <p class="ks-section__desc">面向平台管理员的节点执行面、访问控制、动态反向代理网关与防篡改审计</p>
         </div>
       </div>
 
@@ -182,31 +218,31 @@ onMounted(load)
           <div class="ks-entry-card__icon ks-icon--blue"><Gauge :size="18" /></div>
           <div class="ks-entry-card__body">
             <div class="ks-entry-card__title">运行总览</div>
-            <div class="ks-entry-card__desc">服务探活与全局资源态势</div>
+            <div class="ks-entry-card__desc">服务探活与八大核心域全局态势</div>
           </div>
         </button>
 
         <button type="button" class="ks-entry-card" @click="router.push('/platform/nodes')">
           <div class="ks-entry-card__icon ks-icon--ok"><Server :size="18" /></div>
           <div class="ks-entry-card__body">
-            <div class="ks-entry-card__title">节点管理</div>
-            <div class="ks-entry-card__desc">主机接入、心跳与凭据轮换</div>
+            <div class="ks-entry-card__title">节点与执行面</div>
+            <div class="ks-entry-card__desc">零信任节点、多区中转节点与主机组</div>
           </div>
         </button>
 
         <button type="button" class="ks-entry-card" @click="router.push('/platform/access')">
           <div class="ks-entry-card__icon ks-icon--blue"><ShieldCheck :size="18" /></div>
           <div class="ks-entry-card__body">
-            <div class="ks-entry-card__title">访问控制</div>
-            <div class="ks-entry-card__desc">账号、角色与接口鉴权策略</div>
+            <div class="ks-entry-card__title">访问控制与风控</div>
+            <div class="ks-entry-card__desc">账号角色、变更工单门禁与数据字典</div>
           </div>
         </button>
 
         <button type="button" class="ks-entry-card" @click="router.push('/platform/gateway')">
           <div class="ks-entry-card__icon ks-icon--ok"><Network :size="18" /></div>
           <div class="ks-entry-card__body">
-            <div class="ks-entry-card__title">网关与制品</div>
-            <div class="ks-entry-card__desc">流量路由、监控与制品验签</div>
+            <div class="ks-entry-card__title">API 网关与监控</div>
+            <div class="ks-entry-card__desc">动态路由、限流熔断、沙箱与调用趋势</div>
           </div>
         </button>
 

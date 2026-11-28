@@ -1,10 +1,22 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Copy, KeyRound, Plus, RefreshCw, RotateCw, Server, ShieldAlert } from 'lucide-vue-next'
+import { Copy, KeyRound, Plus, Radio, RefreshCw, RotateCw, Server, ShieldAlert, Trash2 } from 'lucide-vue-next'
 import KsBanner from '@/components/ks/KsBanner.vue'
 import { api, ApiError } from '@/api/client'
 import { useScopeStore } from '@/stores/scope'
+
+interface HostMetrics {
+  os_info?: string
+  kernel_version?: string
+  cpu_cores?: number
+  memory_total_mb?: number
+  memory_used_mb?: number
+  disk_total_gb?: number
+  disk_used_gb?: number
+  load1?: number
+  uptime_sec?: number
+}
 
 interface NodeItem {
   node_id: string
@@ -13,14 +25,50 @@ interface NodeItem {
   os_arch: string
   agent_version: string
   status: string
+  zone?: string
+  relay_id?: string
   labels?: Record<string, string>
+  metrics?: HostMetrics
   cred_version: number
   last_seen_at: string
   enrolled_at: string
 }
 
+interface RelayItem {
+  relay_id: string
+  relay_name: string
+  zone: string
+  endpoint_url: string
+  status: string
+  cas_hits: number
+  relay_version: string
+  last_seen_at: string
+}
+
+interface HostGroupItem {
+  group_id: string
+  name: string
+  description: string
+  node_ids: string[]
+}
+
+interface ExecTaskItem {
+  exec_task_id: string
+  node_id: string
+  caller_domain: string
+  task_kind: string
+  status: string
+  exit_code: number
+  duration_ms: number
+  created_at: string
+}
+
 const scope = useScopeStore()
+const activeTab = ref('nodes')
 const nodes = ref<NodeItem[]>([])
+const relays = ref<RelayItem[]>([])
+const hostGroups = ref<HostGroupItem[]>([])
+const execTasks = ref<ExecTaskItem[]>([])
 const loading = ref(false)
 const statusFilter = ref<'ALL' | 'ONLINE' | 'DEGRADED' | 'OFFLINE'>('ALL')
 const keyword = ref('')
@@ -31,6 +79,10 @@ const enrollZone = ref('dc-a')
 const enrollTTL = ref(15)
 const issuedToken = ref('')
 const issuing = ref(false)
+
+// Host group modal
+const groupDlg = ref(false)
+const groupForm = ref({ name: '', description: '', nodeIds: [] as string[] })
 
 // Detail drawer
 const detailNode = ref<NodeItem | null>(null)
@@ -64,13 +116,17 @@ const enrollCommand = computed(() => {
 function statusMeta(st: string) {
   switch (st) {
     case 'ONLINE':
-      return { label: '运行中', cls: 'ks-pill-ok' }
+    case 'SUCCEEDED':
+      return { label: st === 'ONLINE' ? '运行中' : '已完成', cls: 'ks-pill-ok' }
     case 'DEGRADED':
-      return { label: '心跳降级', cls: 'ks-pill-warn' }
     case 'ISOLATED':
-      return { label: '已隔离', cls: 'ks-pill-warn' }
+    case 'RUNNING':
+      return { label: st === 'ISOLATED' ? '已隔离' : st === 'RUNNING' ? '执行中' : '心跳降级', cls: 'ks-pill-warn' }
     case 'REVOKED':
-      return { label: '已吊销', cls: 'ks-pill-danger' }
+    case 'FAILED':
+      return { label: st === 'REVOKED' ? '已吊销' : '失败', cls: 'ks-pill-danger' }
+    case 'PENDING':
+      return { label: '待拉取', cls: 'ks-pill-blue' }
     default:
       return { label: '已离线', cls: 'ks-pill-danger' }
   }
@@ -88,8 +144,16 @@ function fmtRelative(iso: string) {
 async function load() {
   loading.value = true
   try {
-    const { data } = await api.get<{ items: NodeItem[] }>('/api/v1/nodes?allApps=true')
-    nodes.value = data.items || []
+    const [nRes, rRes, gRes, tRes] = await Promise.all([
+      api.get<{ items: NodeItem[] }>('/api/v1/nodes?allApps=true'),
+      api.get<{ items: RelayItem[] }>('/api/v1/exec/relays?allApps=true'),
+      api.get<{ items: HostGroupItem[] }>('/api/v1/exec/host-groups?allApps=true'),
+      api.get<{ items: ExecTaskItem[] }>('/api/v1/exec/tasks?allApps=true'),
+    ])
+    nodes.value = nRes.data.items || []
+    relays.value = rRes.data.items || []
+    hostGroups.value = gRes.data.items || []
+    execTasks.value = tRes.data.items || []
     if (detailNode.value) {
       const updated = nodes.value.find((n) => n.node_id === detailNode.value?.node_id)
       if (updated) detailNode.value = updated
@@ -137,7 +201,7 @@ async function rotateCred(node: NodeItem) {
   try {
     const { data } = await api.post<{ newCredential: string }>(`/api/v1/nodes/${node.node_id}/rotate-credential`)
     rotatedCred.value = { nodeId: node.node_id, hostname: node.hostname, cred: data.newCredential }
-    ElMessage.success(`节点 ${node.hostname} 安全凭据已轮换（旧凭据 5 分钟内平滑过渡）`)
+    ElMessage.success(`节点 ${node.hostname} 安全凭据已轮换`)
     await load()
   } catch (e) {
     ElMessage.error(e instanceof ApiError ? e.message : String(e))
@@ -163,6 +227,28 @@ async function setAction(node: NodeItem, act: 'isolate' | 'unisolate' | 'revoke'
   }
 }
 
+async function createHostGroup() {
+  try {
+    await api.post('/api/v1/exec/host-groups', groupForm.value)
+    ElMessage.success('主机组已创建')
+    groupDlg.value = false
+    groupForm.value = { name: '', description: '', nodeIds: [] }
+    await load()
+  } catch (e) {
+    ElMessage.error(e instanceof ApiError ? e.message : String(e))
+  }
+}
+
+async function deleteHostGroup(id: string) {
+  try {
+    await api.del(`/api/v1/exec/host-groups/${id}`)
+    ElMessage.success('主机组已删除')
+    await load()
+  } catch (e) {
+    ElMessage.error(e instanceof ApiError ? e.message : String(e))
+  }
+}
+
 onMounted(load)
 watch(() => [scope.tenantId, scope.appId], load)
 </script>
@@ -170,92 +256,164 @@ watch(() => [scope.tenantId, scope.appId], load)
 <template>
   <div class="ks-page">
     <KsBanner
-      title="节点管理"
-      description="统一纳管数据中心与边缘主机节点，支持一次性令牌安全接入、实时心跳巡检、双轨凭据轮换与节点隔离管控。"
+      title="节点与零信任执行面"
+      description="统一纳管数据中心与跨隔离区主机节点，支持一次性令牌安全接入、实时资源指标采集、多区中转节点（Relay）、主机分组与执行面任务追踪。"
       :icon="Server"
       :badge="`${counts.online}/${counts.all} 在线`"
+      :tabs="[
+        { key: 'nodes', label: '主机节点池', count: nodes.length },
+        { key: 'relays', label: '区域中转节点 (Relay)', count: relays.length },
+        { key: 'groups', label: '主机组管理', count: hostGroups.length },
+        { key: 'tasks', label: '执行面任务记录', count: execTasks.length },
+      ]"
+      :active-tab="activeTab"
+      @update:active-tab="activeTab = $event"
     >
       <template #actions>
         <el-button :loading="loading" @click="load"><RefreshCw :size="14" /><span class="ks-gap">刷新</span></el-button>
-        <el-button type="primary" @click="openEnrollModal"><Plus :size="14" /><span class="ks-gap">接入新节点</span></el-button>
+        <el-button v-if="activeTab === 'groups'" type="primary" @click="groupDlg = true"><Plus :size="14" /><span class="ks-gap">新建主机组</span></el-button>
+        <el-button v-else type="primary" @click="openEnrollModal"><Plus :size="14" /><span class="ks-gap">接入新节点</span></el-button>
       </template>
     </KsBanner>
 
-    <!-- KubeSphere Status Filter Chips -->
-    <div class="ki-chips">
-      <div class="ki-chip" :class="{ 'ki-chip--active': statusFilter === 'ALL' }" @click="statusFilter = 'ALL'">
-        <div class="ki-chip__bar" />
-        <div>
-          <div class="ki-chip__label">全部节点</div>
-          <div class="ki-chip__val ki-num">{{ counts.all }}</div>
+    <!-- Tab 1: Nodes Fleet -->
+    <template v-if="activeTab === 'nodes'">
+      <div class="ki-chips">
+        <div class="ki-chip" :class="{ 'ki-chip--active': statusFilter === 'ALL' }" @click="statusFilter = 'ALL'">
+          <div class="ki-chip__bar" />
+          <div>
+            <div class="ki-chip__label">全部节点</div>
+            <div class="ki-chip__val ki-num">{{ counts.all }}</div>
+          </div>
+        </div>
+        <div class="ki-chip" :class="{ 'ki-chip--active': statusFilter === 'ONLINE' }" @click="statusFilter = 'ONLINE'">
+          <div class="ki-chip__bar ki-chip__bar--ok" />
+          <div>
+            <div class="ki-chip__label">运行中</div>
+            <div class="ki-chip__val ki-num">{{ counts.online }}</div>
+          </div>
+        </div>
+        <div class="ki-chip" :class="{ 'ki-chip--active': statusFilter === 'DEGRADED' }" @click="statusFilter = 'DEGRADED'">
+          <div class="ki-chip__bar ki-chip__bar--warn" />
+          <div>
+            <div class="ki-chip__label">降级 / 已隔离</div>
+            <div class="ki-chip__val ki-num">{{ counts.degraded }}</div>
+          </div>
+        </div>
+        <div class="ki-chip" :class="{ 'ki-chip--active': statusFilter === 'OFFLINE' }" @click="statusFilter = 'OFFLINE'">
+          <div class="ki-chip__bar ki-chip__bar--danger" />
+          <div>
+            <div class="ki-chip__label">已离线 / 吊销</div>
+            <div class="ki-chip__val ki-num">{{ counts.offline }}</div>
+          </div>
         </div>
       </div>
-      <div class="ki-chip" :class="{ 'ki-chip--active': statusFilter === 'ONLINE' }" @click="statusFilter = 'ONLINE'">
-        <div class="ki-chip__bar ki-chip__bar--ok" />
-        <div>
-          <div class="ki-chip__label">运行中</div>
-          <div class="ki-chip__val ki-num">{{ counts.online }}</div>
+
+      <div v-if="rotatedCred" class="ki-card ks-alert-card">
+        <div class="ks-alert-head">
+          <div class="ks-alert-title"><KeyRound :size="15" /><span>节点 {{ rotatedCred.hostname }} 新安全凭据（仅展示一次）</span></div>
+          <el-button size="small" @click="copyText(rotatedCred.cred, '凭据已复制')"><Copy :size="12" /><span class="ks-gap-xs">复制凭据</span></el-button>
         </div>
+        <code class="ki-mono ks-code-line">{{ rotatedCred.cred }}</code>
       </div>
-      <div class="ki-chip" :class="{ 'ki-chip--active': statusFilter === 'DEGRADED' }" @click="statusFilter = 'DEGRADED'">
-        <div class="ki-chip__bar ki-chip__bar--warn" />
-        <div>
-          <div class="ki-chip__label">降级 / 已隔离</div>
-          <div class="ki-chip__val ki-num">{{ counts.degraded }}</div>
+
+      <div class="ki-card">
+        <div class="ks-bar">
+          <el-input v-model="keyword" placeholder="按主机名或内网 IP 检索..." clearable style="max-width: 300px" />
         </div>
+        <el-table :data="filtered" size="small" empty-text="当前筛选条件下暂无主机节点，点击「接入新节点」获取一次性接入命令">
+          <el-table-column label="主机名称" min-width="200">
+            <template #default="{ row }">
+              <button type="button" class="ks-link-btn" @click="openDetail(row)">{{ row.hostname }}</button>
+              <div class="ks-sub ki-mono">{{ row.node_id }}</div>
+            </template>
+          </el-table-column>
+          <el-table-column label="状态" width="105">
+            <template #default="{ row }">
+              <span class="ki-badge" :class="statusMeta(row.status).cls">{{ statusMeta(row.status).label }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column prop="ip_address" label="IP 地址" width="130">
+            <template #default="{ row }"><span class="ki-mono">{{ row.ip_address || '-' }}</span></template>
+          </el-table-column>
+          <el-table-column label="实时负载 (CPU / 内存 / 磁盘)" min-width="205">
+            <template #default="{ row }">
+              <span v-if="row.metrics && (row.metrics.cpu_cores || row.metrics.memory_total_mb)" class="ki-mono ks-metric-text">
+                {{ row.metrics.cpu_cores || 0 }}C · 内存 {{ row.metrics.memory_total_mb ? Math.round(((row.metrics.memory_used_mb || 0) / row.metrics.memory_total_mb) * 100) : 0 }}% · 盘 {{ row.metrics.disk_total_gb ? Math.round(((row.metrics.disk_used_gb || 0) / row.metrics.disk_total_gb) * 100) : 0 }}%
+              </span>
+              <span v-else class="ki-muted">待上报</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="最近心跳" width="115">
+            <template #default="{ row }"><span class="ki-muted">{{ fmtRelative(row.last_seen_at) }}</span></template>
+          </el-table-column>
+          <el-table-column label="操作" width="235">
+            <template #default="{ row }">
+              <div class="ki-row-actions">
+                <el-button size="small" @click="openDetail(row)">详情</el-button>
+                <el-button size="small" :disabled="row.status === 'REVOKED'" @click="rotateCred(row)">
+                  <RotateCw :size="12" /><span class="ks-gap-xs">轮换凭据</span>
+                </el-button>
+                <el-button v-if="row.status !== 'ISOLATED'" size="small" :disabled="row.status === 'REVOKED'" @click="setAction(row, 'isolate')">隔离</el-button>
+                <el-button v-else size="small" @click="setAction(row, 'unisolate')">恢复</el-button>
+              </div>
+            </template>
+          </el-table-column>
+        </el-table>
       </div>
-      <div class="ki-chip" :class="{ 'ki-chip--active': statusFilter === 'OFFLINE' }" @click="statusFilter = 'OFFLINE'">
-        <div class="ki-chip__bar ki-chip__bar--danger" />
-        <div>
-          <div class="ki-chip__label">已离线 / 吊销</div>
-          <div class="ki-chip__val ki-num">{{ counts.offline }}</div>
-        </div>
-      </div>
+    </template>
+
+    <!-- Tab 2: Multi-Zone Relays -->
+    <div v-else-if="activeTab === 'relays'" class="ki-card">
+      <div class="ki-card__title"><span><Radio :size="15" class="ks-inline-icon" /> 跨隔离区中转与区域制品缓存节点 (Relay)</span></div>
+      <el-table :data="relays" size="small" empty-text="暂无在线中转节点，可通过 bin/liveops-relay 启动并接入">
+        <el-table-column prop="relay_name" label="中转节点名" width="170" />
+        <el-table-column prop="zone" label="服务区域" width="110"><template #default="{ row }"><span class="ki-badge ks-pill-blue ki-mono">{{ row.zone }}</span></template></el-table-column>
+        <el-table-column prop="endpoint_url" label="监听地址" min-width="200"><template #default="{ row }"><span class="ki-mono">{{ row.endpoint_url }}</span></template></el-table-column>
+        <el-table-column label="CAS 命中" width="100"><template #default="{ row }"><span class="ki-num">{{ row.cas_hits || 0 }}</span></template></el-table-column>
+        <el-table-column label="状态" width="110">
+          <template #default="{ row }"><span class="ki-badge" :class="row.status === 'ONLINE' ? 'ks-pill-ok' : 'ks-pill-warn'">{{ row.status }}</span></template>
+        </el-table-column>
+        <el-table-column label="最近心跳" width="140"><template #default="{ row }"><span class="ki-muted">{{ fmtRelative(row.last_seen_at) }}</span></template></el-table-column>
+      </el-table>
     </div>
 
-    <div v-if="rotatedCred" class="ki-card ks-alert-card">
-      <div class="ks-alert-head">
-        <div class="ks-alert-title"><KeyRound :size="15" /><span>节点 {{ rotatedCred.hostname }} 新安全凭据（仅展示一次）</span></div>
-        <el-button size="small" @click="copyText(rotatedCred.cred, '凭据已复制')"><Copy :size="12" /><span class="ks-gap-xs">复制凭据</span></el-button>
+    <!-- Tab 3: Host Groups -->
+    <div v-else-if="activeTab === 'groups'" class="ki-card">
+      <div class="ki-card__title">
+        <span>主机组列表</span>
+        <el-button size="small" type="primary" @click="groupDlg = true"><Plus :size="12" /><span class="ks-gap-xs">新建主机组</span></el-button>
       </div>
-      <code class="ki-mono ks-code-line">{{ rotatedCred.cred }}</code>
+      <el-table :data="hostGroups" size="small" empty-text="暂无主机组">
+        <el-table-column prop="name" label="主机组名称" width="180" />
+        <el-table-column prop="description" label="用途说明" min-width="200" />
+        <el-table-column label="成员节点数" width="120">
+          <template #default="{ row }"><span class="ki-badge ks-pill-blue">{{ row.node_ids?.length || 0 }} 台</span></template>
+        </el-table-column>
+        <el-table-column label="操作" width="90">
+          <template #default="{ row }">
+            <el-button size="small" type="danger" plain @click="deleteHostGroup(row.group_id)"><Trash2 :size="12" /></el-button>
+          </template>
+        </el-table-column>
+      </el-table>
     </div>
 
-    <div class="ki-card">
-      <div class="ks-bar">
-        <el-input v-model="keyword" placeholder="按主机名或内网 IP 检索..." clearable style="max-width: 300px" />
-      </div>
-      <el-table :data="filtered" size="small" empty-text="当前筛选条件下暂无主机节点，点击「接入新节点」获取一次性接入命令">
-        <el-table-column label="主机名称" min-width="210">
-          <template #default="{ row }">
-            <button type="button" class="ks-link-btn" @click="openDetail(row)">{{ row.hostname }}</button>
-            <div class="ks-sub ki-mono">{{ row.node_id }}</div>
-          </template>
+    <!-- Tab 4: Exec Tasks -->
+    <div v-else class="ki-card">
+      <div class="ki-card__title"><span>近期边缘节点执行任务历史</span></div>
+      <el-table :data="execTasks" size="small" empty-text="暂无边缘执行任务记录">
+        <el-table-column prop="exec_task_id" label="任务标识" width="170"><template #default="{ row }"><span class="ki-mono">{{ row.exec_task_id }}</span></template></el-table-column>
+        <el-table-column prop="node_id" label="目标节点" width="160"><template #default="{ row }"><span class="ki-mono">{{ row.node_id }}</span></template></el-table-column>
+        <el-table-column label="来源 / 类型" width="170">
+          <template #default="{ row }"><span class="ki-badge ks-pill-blue ki-mono">{{ row.caller_domain }} / {{ row.task_kind }}</span></template>
         </el-table-column>
-        <el-table-column label="状态" width="115">
-          <template #default="{ row }">
-            <span class="ki-badge" :class="statusMeta(row.status).cls">{{ statusMeta(row.status).label }}</span>
-          </template>
+        <el-table-column label="状态" width="110">
+          <template #default="{ row }"><span class="ki-badge" :class="statusMeta(row.status).cls">{{ statusMeta(row.status).label }}</span></template>
         </el-table-column>
-        <el-table-column prop="ip_address" label="IP 地址" width="135">
-          <template #default="{ row }"><span class="ki-mono">{{ row.ip_address || '-' }}</span></template>
+        <el-table-column label="退出码 / 耗时" width="140">
+          <template #default="{ row }"><span class="ki-mono">exit {{ row.exit_code }} · {{ row.duration_ms }}ms</span></template>
         </el-table-column>
-        <el-table-column prop="os_arch" label="系统架构" width="120" />
-        <el-table-column label="最近心跳" width="130">
-          <template #default="{ row }"><span class="ki-muted">{{ fmtRelative(row.last_seen_at) }}</span></template>
-        </el-table-column>
-        <el-table-column label="操作" width="240">
-          <template #default="{ row }">
-            <div class="ki-row-actions">
-              <el-button size="small" @click="openDetail(row)">详情</el-button>
-              <el-button size="small" :disabled="row.status === 'REVOKED'" @click="rotateCred(row)">
-                <RotateCw :size="12" /><span class="ks-gap-xs">轮换凭据</span>
-              </el-button>
-              <el-button v-if="row.status !== 'ISOLATED'" size="small" :disabled="row.status === 'REVOKED'" @click="setAction(row, 'isolate')">隔离</el-button>
-              <el-button v-else size="small" @click="setAction(row, 'unisolate')">恢复</el-button>
-            </div>
-          </template>
-        </el-table-column>
+        <el-table-column label="下发时间" width="140"><template #default="{ row }"><span class="ki-muted">{{ fmtRelative(row.created_at) }}</span></template></el-table-column>
       </el-table>
     </div>
 
@@ -279,6 +437,20 @@ watch(() => [scope.tenantId, scope.appId], load)
           <div class="k">节点标识</div>
           <div class="full ki-mono">{{ detailNode.node_id }}</div>
         </div>
+
+        <template v-if="detailNode.metrics && (detailNode.metrics.cpu_cores || detailNode.metrics.memory_total_mb)">
+          <div class="section-title">实时主机资源指标</div>
+          <div class="kv-grid">
+            <div class="k">操作系统</div>
+            <div class="ki-mono">{{ detailNode.metrics.os_info || '-' }}</div>
+            <div class="k">CPU 核心 / 1m 负载</div>
+            <div class="ki-mono">{{ detailNode.metrics.cpu_cores }} 核 / {{ (detailNode.metrics.load1 || 0).toFixed(2) }}</div>
+            <div class="k">内存使用 / 总量</div>
+            <div class="ki-mono">{{ detailNode.metrics.memory_used_mb || 0 }} / {{ detailNode.metrics.memory_total_mb || 0 }} MB</div>
+            <div class="k">磁盘使用 / 总量</div>
+            <div class="ki-mono">{{ detailNode.metrics.disk_used_gb || 0 }} / {{ detailNode.metrics.disk_total_gb || 0 }} GB</div>
+          </div>
+        </template>
 
         <div class="section-title">节点标签</div>
         <div class="ks-tags">
@@ -330,6 +502,23 @@ watch(() => [scope.tenantId, scope.appId], load)
         <el-button v-if="issuedToken" type="primary" @click="load(); enrollModal = false">刷新节点列表</el-button>
       </template>
     </el-dialog>
+
+    <!-- Host Group Modal -->
+    <el-dialog v-model="groupDlg" title="新建执行面主机组" width="480px">
+      <el-form label-position="top">
+        <el-form-item label="主机组名称" required><el-input v-model="groupForm.name" placeholder="例如: 门急诊核心应用节点组" /></el-form-item>
+        <el-form-item label="描述"><el-input v-model="groupForm.description" /></el-form-item>
+        <el-form-item label="选择成员节点">
+          <el-select v-model="groupForm.nodeIds" multiple style="width: 100%">
+            <el-option v-for="n in nodes" :key="n.node_id" :label="`${n.hostname} (${n.ip_address || n.node_id})`" :value="n.node_id" />
+          </el-select>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="groupDlg = false">取消</el-button>
+        <el-button type="primary" @click="createHostGroup">创建主机组</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -340,6 +529,11 @@ watch(() => [scope.tenantId, scope.appId], load)
 
 .ks-gap-xs {
   margin-left: 4px;
+}
+
+.ks-inline-icon {
+  vertical-align: -2px;
+  margin-right: 6px;
 }
 
 .ks-bar {
@@ -363,6 +557,11 @@ watch(() => [scope.tenantId, scope.appId], load)
 .ks-sub {
   font-size: 11px;
   color: var(--ki-text-muted);
+}
+
+.ks-metric-text {
+  font-size: var(--ki-fs-xs);
+  color: var(--ki-text-secondary);
 }
 
 .ks-alert-card {
@@ -389,7 +588,7 @@ watch(() => [scope.tenantId, scope.appId], load)
 
 .ks-code-line {
   display: block;
-  word-break: break-all;
+  overflow-wrap: anywhere;
   color: var(--ki-text-primary);
 }
 
@@ -423,7 +622,7 @@ watch(() => [scope.tenantId, scope.appId], load)
   background-color: var(--ki-bg-terminal);
   color: var(--ki-term-fg);
   white-space: pre-wrap;
-  word-break: break-all;
+  overflow-wrap: anywhere;
   margin: 0;
 }
 

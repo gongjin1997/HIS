@@ -62,6 +62,17 @@ interface EnvViewCheck {
   conflicts: Array<{ key: string; sources: string[]; effective_source: string }>
 }
 
+interface ConfigParamRow {
+  param_id: string
+  env_tier: string
+  param_level: string
+  service_name: string
+  param_key: string
+  value: string
+  is_secret: boolean
+  description: string
+}
+
 const scope = useScopeStore()
 const activeTab = ref('configs')
 const subView = ref<'editor' | 'yaml' | 'history'>('editor')
@@ -90,6 +101,14 @@ const viewCheck = ref<EnvViewCheck | null>(null)
 // Create Config Modal
 const createDlg = ref(false)
 const createForm = ref({ name: '', format: 'kv', description: '', initialKey: 'APP_ENV', initialVal: 'production', isSecret: false })
+
+// Config Parameters (Global / Service) & Cross-Env Clone
+const params = ref<ConfigParamRow[]>([])
+const paramEnvFilter = ref('')
+const paramDlg = ref(false)
+const paramForm = ref({ envTier: 'prod', paramLevel: 'global', serviceName: '', paramKey: '', value: '', description: '', isSecret: false })
+const cloneDlg = ref(false)
+const cloneForm = ref({ targetName: '', targetEnvTier: 'uat' })
 
 const filteredConfigs = computed(() => {
   const q = searchCfg.value.trim().toLowerCase()
@@ -129,12 +148,14 @@ const diffRows = computed(() => {
 async function load() {
   loading.value = true
   try {
-    const [cRes, eRes] = await Promise.all([
+    const [cRes, eRes, pRes] = await Promise.all([
       api.get<{ items: ConfigItem[] }>('/api/v1/config/configurations'),
       api.get<{ items: EnvItem[] }>('/api/v1/config/environments'),
+      api.get<{ items: ConfigParamRow[] }>('/api/v1/config/parameters'),
     ])
     configs.value = cRes.data.items || []
     envs.value = eRes.data.items || []
+    params.value = pRes.data.items || []
     if (configs.value.length > 0) {
       const target = configs.value.find((c) => c.cfg_id === selectedCfg.value?.cfg_id) || configs.value[0]
       await selectConfig(target)
@@ -145,6 +166,46 @@ async function load() {
     }
   } finally {
     loading.value = false
+  }
+}
+
+async function upsertParam() {
+  try {
+    await api.post('/api/v1/config/parameters', paramForm.value)
+    ElMessage.success('运行参数已保存')
+    paramDlg.value = false
+    paramForm.value = { envTier: 'prod', paramLevel: 'global', serviceName: '', paramKey: '', value: '', description: '', isSecret: false }
+    await load()
+  } catch (e) {
+    ElMessage.error(e instanceof ApiError ? e.message : String(e))
+  }
+}
+
+async function deleteParam(paramId: string) {
+  try {
+    await api.del(`/api/v1/config/parameters/${paramId}`)
+    ElMessage.success('运行参数已删除')
+    await load()
+  } catch (e) {
+    ElMessage.error(e instanceof ApiError ? e.message : String(e))
+  }
+}
+
+function openCloneModal() {
+  if (!selectedCfg.value) return
+  cloneForm.value = { targetName: `${selectedCfg.value.name}-uat`, targetEnvTier: 'uat' }
+  cloneDlg.value = true
+}
+
+async function submitCloneConfig() {
+  if (!selectedCfg.value) return
+  try {
+    await api.post(`/api/v1/config/configurations/${selectedCfg.value.cfg_id}/clone`, cloneForm.value)
+    ElMessage.success('跨环境安全克隆完成（敏感密文字段已自动剥离脱敏）')
+    cloneDlg.value = false
+    await load()
+  } catch (e) {
+    ElMessage.error(e instanceof ApiError ? e.message : String(e))
   }
 }
 
@@ -291,13 +352,16 @@ watch(() => [scope.tenantId, scope.appId], load)
       :tabs="[
         { key: 'configs', label: '配置集管理', count: configs.length },
         { key: 'environments', label: '环境合集与冲突检测', count: envs.length },
+        { key: 'parameters', label: '全局/服务参数库', count: params.length },
       ]"
       :active-tab="activeTab"
       @update:active-tab="activeTab = $event"
     >
       <template #actions>
         <el-button :loading="loading" @click="load"><RefreshCw :size="14" /><span class="ks-gap">刷新</span></el-button>
-        <el-button type="primary" @click="createDlg = true"><Plus :size="14" /><span class="ks-gap">新建配置集</span></el-button>
+        <el-button v-if="activeTab === 'configs' && selectedCfg" @click="openCloneModal"><Copy :size="14" /><span class="ks-gap">跨环境克隆</span></el-button>
+        <el-button v-if="activeTab === 'parameters'" type="primary" @click="paramDlg = true"><Plus :size="14" /><span class="ks-gap">新增参数</span></el-button>
+        <el-button v-else type="primary" @click="createDlg = true"><Plus :size="14" /><span class="ks-gap">新建配置集</span></el-button>
       </template>
     </KsBanner>
 
@@ -447,7 +511,7 @@ watch(() => [scope.tenantId, scope.appId], load)
     </div>
 
     <!-- Tab 2: Environment Composition & Priority Reordering -->
-    <div v-else class="ks-split">
+    <div v-else-if="activeTab === 'environments'" class="ks-split">
       <div class="ki-card">
         <div class="ki-card__title"><span>环境列表</span></div>
         <div class="ks-cfg-list">
@@ -511,6 +575,32 @@ watch(() => [scope.tenantId, scope.appId], load)
       </div>
     </div>
 
+    <!-- Tab 3: Global & Service Runtime Parameters -->
+    <div v-else class="ki-card">
+      <div class="ki-card__title">
+        <span>五套环境全局 / 服务运行参数（支撑版本交付三级参数自动合并）</span>
+        <el-select v-model="paramEnvFilter" size="small" clearable placeholder="按环境筛选" style="width: 140px">
+          <el-option v-for="e in ['dev', 'sit', 'uat', 'beta', 'prod']" :key="e" :label="e.toUpperCase()" :value="e" />
+        </el-select>
+      </div>
+      <el-table :data="params.filter((p) => !paramEnvFilter || p.env_tier === paramEnvFilter)" size="small" empty-text="暂无运行参数">
+        <el-table-column prop="env_tier" label="环境" width="90"><template #default="{ row }"><span class="ki-badge ks-pill-ok ki-mono">{{ row.env_tier }}</span></template></el-table-column>
+        <el-table-column label="层级 / 服务" width="170">
+          <template #default="{ row }">
+            <span class="ki-badge" :class="row.param_level === 'service' ? 'ks-pill-blue' : 'ks-pill-neutral'">{{ row.param_level === 'service' ? row.service_name : '全局基线' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="param_key" label="参数键" width="210"><template #default="{ row }"><span class="ki-mono">{{ row.param_key }}</span></template></el-table-column>
+        <el-table-column prop="value" label="参数值" min-width="200"><template #default="{ row }"><span class="ki-mono">{{ row.is_secret ? '******' : row.value }}</span></template></el-table-column>
+        <el-table-column prop="description" label="说明" min-width="160" />
+        <el-table-column label="操作" width="80">
+          <template #default="{ row }">
+            <el-button size="small" type="danger" plain @click="deleteParam(row.param_id)"><Trash2 :size="12" /></el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </div>
+
     <!-- Audited Secret Reveal Dialog -->
     <el-dialog v-model="revealDlg" title="查看加密配置明文" width="440px">
       <p class="ki-muted">您正在申请查看加密字段 <code class="ki-mono">{{ revealTargetKey }}</code> 的明文内容，系统将记录本次查看操作至审计日志。</p>
@@ -537,6 +627,51 @@ watch(() => [scope.tenantId, scope.appId], load)
       <template #footer>
         <el-button @click="createDlg = false">取消</el-button>
         <el-button type="primary" @click="createConfig">确认创建</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- Upsert Parameter Modal -->
+    <el-dialog v-model="paramDlg" title="新增 / 更新运行参数" width="480px">
+      <el-form label-position="top">
+        <el-form-item label="目标环境" required>
+          <el-select v-model="paramForm.envTier" style="width: 100%">
+            <el-option v-for="e in ['dev', 'sit', 'uat', 'beta', 'prod']" :key="e" :label="e.toUpperCase()" :value="e" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="参数作用域">
+          <el-radio-group v-model="paramForm.paramLevel">
+            <el-radio-button value="global">全局级 (Global)</el-radio-button>
+            <el-radio-button value="service">服务级 (Service)</el-radio-button>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item v-if="paramForm.paramLevel === 'service'" label="所属服务名" required>
+          <el-input v-model="paramForm.serviceName" placeholder="例如: his-emr-api" />
+        </el-form-item>
+        <el-form-item label="参数键" required><el-input v-model="paramForm.paramKey" placeholder="例如: LOG_LEVEL" /></el-form-item>
+        <el-form-item label="参数值" required><el-input v-model="paramForm.value" placeholder="例如: info" /></el-form-item>
+        <el-form-item label="加密存储"><el-switch v-model="paramForm.isSecret" /></el-form-item>
+        <el-form-item label="说明"><el-input v-model="paramForm.description" /></el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="paramDlg = false">取消</el-button>
+        <el-button type="primary" @click="upsertParam">保存参数</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- Cross-Env Safe Clone Modal -->
+    <el-dialog v-model="cloneDlg" title="跨环境安全克隆配置集" width="440px">
+      <p class="ki-muted">克隆至目标环境时，系统将自动剥离原配置中的加密敏感凭证值，防止高环境密钥向低环境泄漏。</p>
+      <el-form label-position="top">
+        <el-form-item label="新配置集名称" required><el-input v-model="cloneForm.targetName" /></el-form-item>
+        <el-form-item label="目标环境标识" required>
+          <el-select v-model="cloneForm.targetEnvTier" style="width: 100%">
+            <el-option v-for="e in ['dev', 'sit', 'uat', 'beta', 'prod']" :key="e" :label="e.toUpperCase()" :value="e" />
+          </el-select>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="cloneDlg = false">取消</el-button>
+        <el-button type="primary" @click="submitCloneConfig">确认安全克隆</el-button>
       </template>
     </el-dialog>
   </div>
